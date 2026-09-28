@@ -1,0 +1,84 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: windows-x64
+            pdfium: win-x64
+            bin: pdf-watermark-wipe-out.exe
+            lib: pdfium.dll
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: macos-arm64
+            pdfium: mac-arm64
+            bin: pdf-watermark-wipe-out
+            lib: libpdfium.dylib
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: macos-x64
+            pdfium: mac-x64
+            bin: pdf-watermark-wipe-out
+            lib: libpdfium.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.asset }}
+
+      - name: Test
+        if: matrix.asset != 'macos-x64'
+        run: cargo test --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build -r --target ${{ matrix.target }}
+
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          STAGE="pdf-watermark-wipe-out-${VER}-${{ matrix.asset }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            chmod +x "$STAGE/${{ matrix.bin }}"
+          fi
+
+          curl -fsSL -o pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F6406/pdfium-${{ matrix.pdfium }}.tgz"
+          mkdir -p pdfium-extract
+          tar -xzf pdfium.tgz -C pdfium-extract
+          LIB=$(find pdfium-extract -name '${{ matrix.lib }}' | head -n 1)
+          test -n "$LIB"
+          cp "$LIB" "$STAGE/${{ matrix.lib }}"
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$STAGE" "${STAGE}.zip"
+          else
+            tar -a -cf "${STAGE}.zip" "$STAGE"
+          fi
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+          ls -lh "${STAGE}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.STAGE }}
+          path: ${{ env.STAGE }}.zip
+          if-no-files-found: error

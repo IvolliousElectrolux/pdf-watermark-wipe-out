@@ -1,0 +1,23 @@
+[package]
+name = "pdf-watermark-wipe-out"
+version = "0.1.0"
+edition = "2021"
+description = "按元素去掉 PDF 里每页位置和内容都相同的水印"
+publish = false
+
+[dependencies]
+async-channel = "2"
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest", "font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lopdf = "0.36"
+pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_6406", "image", "thread_safe"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+
+[profile.release]
+lto = false
+codegen-units = 16
+opt-level = 3
+strip = true
