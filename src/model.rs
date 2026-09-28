@@ -1,5 +1,8 @@
 //! 元素指纹: 内容相同, 并且在页面上的相对位置, 大小也相同.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 /// 位置容差, 约占页面的 0.8% (A4 上大约 5 pt).
@@ -249,15 +252,109 @@ pub fn remember(file: &mut MemoryFile, fp: &Fingerprint) -> bool {
     true
 }
 
-/// 输出写到源文件旁边, 不覆盖原稿. 已经是「去水印」文件时就地覆盖.
-pub fn output_path(source: &std::path::Path) -> std::path::PathBuf {
-    let dir = source.parent().unwrap_or_else(|| std::path::Path::new("."));
+pub(crate) fn matching<'a>(elements: &'a [Elem], marks: &[Fingerprint]) -> Vec<&'a Elem> {
+    elements
+        .iter()
+        .filter(|elem| marks.iter().any(|mark| same_mark(&elem.fingerprint(), mark)))
+        .collect()
+}
+
+pub(crate) fn edits_of(elements: &[&Elem]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    for elem in elements {
+        edits.extend(elem.edits.iter().copied());
+    }
+    edits.sort_by_key(|edit| {
+        let key = match edit.key {
+            StreamKey::Page(n, g) => (0u8, n, g),
+            StreamKey::Stream(n, g) => (1u8, n, g),
+        };
+        (key, edit.op, edit.mode as u8)
+    });
+    edits.dedup();
+    edits
+}
+
+pub fn is_cleaned_stem(stem: &str) -> bool {
+    stem.ends_with(".去水印") || stem.contains(".去水印-")
+}
+
+pub fn is_cleaned_output(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(is_cleaned_stem)
+}
+
+pub fn cleaned_file_name(source: &Path) -> std::ffi::OsString {
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    if stem.ends_with(".去水印") || stem.contains(".去水印-") {
+    if is_cleaned_stem(stem) {
+        return source
+            .file_name()
+            .unwrap_or_else(|| OsStr::new("output.pdf"))
+            .to_os_string();
+    }
+    format!("{stem}.去水印.pdf").into()
+}
+
+/// 输出写到源文件旁边, 不覆盖原稿. 已经是「去水印」文件时就地覆盖.
+pub fn output_path(source: &Path) -> PathBuf {
+    let dir = source.parent().unwrap_or_else(|| Path::new("."));
+    if is_cleaned_output(source) {
         return source.to_path_buf();
     }
-    dir.join(format!("{stem}.去水印.pdf"))
+    dir.join(cleaned_file_name(source))
+}
+
+/// 批量输出: 用来源目录里的相对路径, 写到另一个目录. 对不上前缀时只用文件名, 避免把绝对路径拼回去盖住原稿.
+pub fn batch_output_path(source: &Path, src_root: &Path, dst_root: &Path) -> PathBuf {
+    let rel = source
+        .strip_prefix(src_root)
+        .map(|path| path.to_path_buf())
+        .unwrap_or_else(|_| {
+            PathBuf::from(
+                source
+                    .file_name()
+                    .unwrap_or_else(|| OsStr::new("output.pdf")),
+            )
+        });
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    dst_root.join(parent).join(cleaned_file_name(source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_output_keeps_subdirs() {
+        let out = batch_output_path(
+            &Path::new("in").join("box").join("a.pdf"),
+            Path::new("in"),
+            Path::new("out"),
+        );
+        assert_eq!(out, Path::new("out").join("box").join("a.去水印.pdf"));
+    }
+
+    #[test]
+    fn cleaned_name_stays() {
+        let out = batch_output_path(
+            &Path::new("in").join("a.去水印.pdf"),
+            Path::new("in"),
+            Path::new("out"),
+        );
+        assert_eq!(out, Path::new("out").join("a.去水印.pdf"));
+    }
+
+    #[test]
+    fn batch_output_falls_back_to_file_name() {
+        let out = batch_output_path(
+            &Path::new("other").join("a.pdf"),
+            Path::new("in"),
+            Path::new("out"),
+        );
+        assert_eq!(out, Path::new("out").join("a.去水印.pdf"));
+    }
 }

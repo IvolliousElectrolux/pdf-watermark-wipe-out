@@ -6,7 +6,7 @@ use lopdf::Document;
 use pdfium_render::prelude::Pdfium;
 
 use crate::extract;
-use crate::model::{self, same_mark, Elem, Fingerprint, MemoryFile, MemoryItem, PageGeom};
+use crate::model::{self, Elem, Fingerprint, MemoryFile, MemoryItem, PageGeom};
 use crate::pdfium_lib;
 
 pub enum Cmd {
@@ -15,6 +15,11 @@ pub enum Cmd {
     Remove { marks: Vec<Fingerprint>, page: u32 },
     SaveAs { path: PathBuf, page: u32 },
     Forget(String),
+    Batch {
+        src: PathBuf,
+        dst: PathBuf,
+        recursive: bool,
+    },
 }
 
 pub struct Opened {
@@ -51,6 +56,12 @@ pub enum Evt {
     },
     Updated(Updated),
     Memory(Vec<MemoryItem>),
+    BatchProgress {
+        done: usize,
+        total: usize,
+        name: String,
+    },
+    BatchDone(crate::batch::BatchReport),
 }
 
 struct Session {
@@ -131,6 +142,20 @@ fn worker(rx: async_channel::Receiver<Cmd>, tx: async_channel::Sender<Evt>) {
                     }
                 }
             }
+            Cmd::Batch {
+                src,
+                dst,
+                recursive,
+            } => match crate::batch::run(&memory, &src, &dst, recursive, |done, total, name| {
+                let _ = tx.send_blocking(Evt::BatchProgress { done, total, name });
+            }) {
+                Ok(report) => {
+                    let _ = tx.send_blocking(Evt::BatchDone(report));
+                }
+                Err(err) => {
+                    let _ = tx.send_blocking(Evt::Failed(err));
+                }
+            },
         }
     }
 }
@@ -143,12 +168,12 @@ fn open_path(
     let mut doc = Document::load(path).map_err(|e| format!("打不开 PDF: {e}"))?;
     let mut extracted = extract::extract(&doc)?;
     let marks: Vec<Fingerprint> = memory.items.iter().map(|item| item.fingerprint()).collect();
-    let hits = matching(&extracted.elements, &marks);
+    let hits = model::matching(&extracted.elements, &marks);
     let removed = hits.len();
     let output = model::output_path(path);
     let mut saved = false;
     if removed > 0 {
-        let edits = edits_of(&hits);
+        let edits = model::edits_of(&hits);
         crate::edit::apply(&mut doc, &edits)?;
         doc.save(&output).map_err(|e| format!("写入失败: {e}"))?;
         extracted = extract::extract(&doc)?;
@@ -191,11 +216,11 @@ fn remove_marks(
     marks: &[Fingerprint],
     page: u32,
 ) -> Result<Updated, String> {
-    let hits = matching(&session.elements, marks);
+    let hits = model::matching(&session.elements, marks);
     if hits.is_empty() {
         return Err("当前选中在各页都没有可去掉的相同元素.".to_string());
     }
-    let edits = edits_of(&hits);
+    let edits = model::edits_of(&hits);
     crate::edit::apply(&mut session.doc, &edits)?;
     let mut remembered = 0;
     for mark in marks {
@@ -277,29 +302,6 @@ fn finish_edit(
         memory: memory.items.clone(),
         page,
     })
-}
-
-fn matching<'a>(elements: &'a [Elem], marks: &[Fingerprint]) -> Vec<&'a Elem> {
-    elements
-        .iter()
-        .filter(|elem| marks.iter().any(|mark| same_mark(&elem.fingerprint(), mark)))
-        .collect()
-}
-
-fn edits_of(elements: &[&Elem]) -> Vec<crate::model::Edit> {
-    let mut edits = Vec::new();
-    for elem in elements {
-        edits.extend(elem.edits.iter().copied());
-    }
-    edits.sort_by_key(|edit| {
-        let key = match edit.key {
-            crate::model::StreamKey::Page(n, g) => (0u8, n, g),
-            crate::model::StreamKey::Stream(n, g) => (1u8, n, g),
-        };
-        (key, edit.op, edit.mode as u8)
-    });
-    edits.dedup();
-    edits
 }
 
 fn render_file(

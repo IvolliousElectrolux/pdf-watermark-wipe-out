@@ -16,6 +16,7 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 
+use crate::batch::BatchReport;
 use crate::model::{self, same_mark, Elem, Fingerprint, MemoryItem, PageGeom};
 use crate::session::{self, Cmd, Evt, Opened, Updated};
 use crate::ui_font;
@@ -67,6 +68,8 @@ pub struct WipeApp {
     match_count: usize,
     drag: Option<Drag>,
     memory: Vec<MemoryItem>,
+    batch_recursive: bool,
+    batch_report: Option<Arc<BatchReport>>,
     status: SharedString,
     busy: bool,
     preview_error: Option<String>,
@@ -104,6 +107,8 @@ impl WipeApp {
             match_count: 0,
             drag: None,
             memory: Vec::new(),
+            batch_recursive: true,
+            batch_report: None,
             status: "打开 PDF. 没有对上记忆时, 点选或框选水印, 再去掉每一页相同的元素.".into(),
             busy: false,
             preview_error: None,
@@ -122,6 +127,21 @@ impl WipeApp {
             }
             Evt::Memory(items) => {
                 self.memory = items;
+            }
+            Evt::BatchProgress { done, total, name } => {
+                self.busy = true;
+                self.status = format!("正在处理 {}/{total}  {}", done + 1, clip(&name, 48)).into();
+            }
+            Evt::BatchDone(report) => {
+                self.busy = false;
+                let unmatched = report.unmatched.len();
+                let failed = report.failed.len();
+                self.status = format!(
+                    "批量完成. 已去掉 {} 个, 没有对应水印 {unmatched} 个, 失败 {failed} 个.",
+                    report.wiped
+                )
+                .into();
+                self.batch_report = Some(Arc::new(report));
             }
             Evt::Opened(opened) => self.apply_opened(opened),
             Evt::Updated(updated) => self.apply_updated(updated),
@@ -353,6 +373,72 @@ impl WipeApp {
             page: self.page,
         });
         cx.notify();
+    }
+
+    fn batch_dirs(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.memory.is_empty() {
+            self.status = "还没有记住的水印. 先点选一处, 去除并记住, 再批量处理.".into();
+            cx.notify();
+            return;
+        }
+        let range = if self.batch_recursive {
+            "含子目录"
+        } else {
+            "仅当前目录"
+        };
+        let Some(src) = rfd::FileDialog::new()
+            .set_title(format!("选择要处理的目录 ({range})"))
+            .pick_folder()
+        else {
+            return;
+        };
+        let mut out_dialog =
+            rfd::FileDialog::new().set_title(format!("选择输出目录 ({range})"));
+        if let Some(parent) = src.parent().filter(|path| path.is_dir()) {
+            out_dialog = out_dialog.set_directory(parent);
+        }
+        let Some(dst) = out_dialog.pick_folder() else {
+            return;
+        };
+        self.busy = true;
+        self.batch_report = None;
+        self.status = format!("正在扫描 ({range}) {}", src.display()).into();
+        self.send(Cmd::Batch {
+            src,
+            dst,
+            recursive: self.batch_recursive,
+        });
+        cx.notify();
+    }
+
+    fn batch_recursive_btn(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.batch_recursive;
+        let enabled = !self.busy;
+        div()
+            .id("batch-recursive")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .text_sm()
+            .cursor_pointer()
+            .bg(if on { rgb(0x1d4ed8) } else { rgb(0xffffff) })
+            .border_color(if on { rgb(0x1e40af) } else { rgb(0x94a3b8) })
+            .text_color(if on { rgb(0xffffff) } else { rgb(0x334155) })
+            .child(if on { "含子目录" } else { "仅此层" })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if enabled {
+                        this.batch_recursive = !this.batch_recursive;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
     fn toggle_mark(&mut self, mark: Fingerprint, shift: bool) {
@@ -884,6 +970,14 @@ impl Render for WipeApp {
                         has_file && !busy,
                         |this, _, cx| this.save_as(cx),
                         cx,
+                    ))
+                    .child(self.batch_recursive_btn(cx))
+                    .child(self.btn(
+                        "batch",
+                        "按记忆批量",
+                        !busy,
+                        |this, _, cx| this.batch_dirs(cx),
+                        cx,
                     )),
             )
             .child(
@@ -983,6 +1077,7 @@ impl WipeApp {
         memory: Vec<MemoryItem>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let batch_report = self.batch_report.clone();
         let selection = if self.selection.is_empty() {
             format!("本页有 {repeated_here} 处在其他页重复. 单击选中, Shift 追加, 或拖拽框选.")
         } else {
@@ -1025,6 +1120,7 @@ impl WipeApp {
                             }),
                     ),
             )
+            .children(batch_report.map(batch_report_view))
             .child(
                 div()
                     .px_3()
@@ -1051,11 +1147,147 @@ impl WipeApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(0x64748b))
-                                .child("去掉之后会记在这里, 下次相同水印直接去除."),
+                                .child("去掉之后会记在这里. 之后可用「按记忆批量」处理整个目录."),
                         )
                     }),
             )
     }
+}
+
+fn batch_report_view(report: Arc<BatchReport>) -> impl IntoElement {
+    let range = if report.recursive {
+        "含子目录"
+    } else {
+        "仅当前目录"
+    };
+    let unmatched_n = report.unmatched.len();
+    let failed_n = report.failed.len();
+    let wiped = report.wiped;
+    let removed = report.removed;
+    let pdfs = report.pdfs;
+    let skipped = report.skipped_cleaned;
+    let mut summary = format!(
+        "{range}. 已去掉 {wiped} 个 ({removed} 处), 没有对应水印 {unmatched_n} 个, 失败 {failed_n} 个."
+    );
+    if skipped > 0 {
+        summary.push_str(&format!(" 跳过已处理 {skipped} 个."));
+    }
+    let output = format!("输出: {}", report.dst.display());
+    let report_path = format!("报告: {}", report.report_path.display());
+    let report_error = report.report_error.clone();
+    let show_unmatched: Vec<String> = report
+        .unmatched
+        .iter()
+        .take(400)
+        .map(|path| path.display().to_string())
+        .collect();
+    let hidden_unmatched = unmatched_n.saturating_sub(show_unmatched.len());
+    let show_failed: Vec<String> = report
+        .failed
+        .iter()
+        .take(40)
+        .map(|(path, err)| format!("{}: {err}", path.display()))
+        .collect();
+    let empty_dir = if pdfs == 0 && skipped > 0 {
+        format!("没有新的 PDF. 跳过了 {skipped} 个已经是去水印结果的文件.")
+    } else if pdfs == 0 {
+        "这个目录里没有 PDF.".to_string()
+    } else {
+        String::new()
+    };
+
+    div()
+        .flex_shrink_0()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_b_1()
+        .border_color(rgb(0xe2e8f0))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("批量结果"),
+        )
+        .child(div().text_xs().text_color(rgb(0x334155)).child(summary))
+        .child(div().text_xs().text_color(rgb(0x64748b)).child(output))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x64748b))
+                .child(report_path),
+        )
+        .when(report_error.is_some(), |col| {
+            let err = report_error.clone().unwrap_or_default();
+            col.child(div().text_xs().text_color(rgb(0xb91c1c)).child(err))
+        })
+        .when(!empty_dir.is_empty(), |col| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child(empty_dir.clone()),
+            )
+        })
+        .when(unmatched_n == 0 && pdfs > 0 && failed_n == 0, |col| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x047857))
+                    .child("全部 PDF 都对上了记忆."),
+            )
+        })
+        .when(unmatched_n > 0, |col| {
+            col.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xb45309))
+                    .child("没有对应水印"),
+            )
+            .child(
+                div()
+                    .id("unmatched-list")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(show_unmatched.into_iter().map(|line| {
+                        div().text_xs().overflow_hidden().child(line)
+                    }))
+                    .when(hidden_unmatched > 0, |list| {
+                        list.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child(format!("还有 {hidden_unmatched} 个, 见报告文件.")),
+                        )
+                    }),
+            )
+        })
+        .when(failed_n > 0, |col| {
+            col.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xb91c1c))
+                    .child("失败"),
+            )
+            .child(
+                div()
+                    .id("failed-list")
+                    .max_h(px(100.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(show_failed.into_iter().map(|line| {
+                        div().text_xs().text_color(rgb(0x7f1d1d)).overflow_hidden().child(line)
+                    })),
+            )
+        })
 }
 
 fn memory_row(item: MemoryItem, cx: &mut Context<WipeApp>) -> impl IntoElement {

@@ -18,6 +18,8 @@
 - Windows: `%APPDATA%\pdf-watermark-wipe-out\memory.json`
 - macOS: `~/Library/Application Support/pdf-watermark-wipe-out/memory.json`
 
+按记住的水印处理整个目录: 工具栏上「含子目录」决定是否连子目录一起处理 (再点一次变成「仅此层」), 然后点「按记忆批量」, 选来源目录和输出目录. 对得上的 PDF 写成「原名.去水印.pdf」, 子目录照原样放到输出目录, 不覆盖原稿. 已经带「.去水印」的文件会跳过. 没有对上记忆的文件列在右侧, 完整列表写在输出目录的「没有对应水印.txt」.
+
 ```
 cargo run --release
 ```
