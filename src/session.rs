@@ -20,6 +20,7 @@ pub enum Cmd {
     SaveAs { path: PathBuf, page: u32 },
     Forget(String),
     ScanClasses { src: PathBuf, dst: PathBuf },
+    ScanColor { src: PathBuf, dst: PathBuf },
     ApplyClass {
         src: PathBuf,
         dst: PathBuf,
@@ -162,6 +163,27 @@ fn worker(rx: async_channel::Receiver<Cmd>, tx: async_channel::Sender<Evt>) {
                     }
                 }
             }
+            Cmd::ScanColor { src, dst } => {
+                let progress_tx = tx.clone();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::group::scan_color(&src, &dst, |done, total, name| {
+                        let _ = progress_tx.send_blocking(Evt::ScanProgress { done, total, name });
+                    })
+                }));
+                match result {
+                    Ok(Ok(scan)) => {
+                        let _ = tx.send_blocking(Evt::Classes(scan));
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send_blocking(Evt::Failed(err));
+                    }
+                    Err(_) => {
+                        let _ = tx.send_blocking(Evt::Failed(
+                            "按颜色扫描中断了, 可以再试一次.".to_string(),
+                        ));
+                    }
+                }
+            }
             Cmd::ScanClasses { src, dst } => {
                 let progress_tx = tx.clone();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -203,6 +225,14 @@ fn worker(rx: async_channel::Receiver<Cmd>, tx: async_channel::Sender<Evt>) {
     }
 }
 
+fn pull(doc: &Document, record_paths: bool, marks: &[Fingerprint]) -> Result<extract::Extracted, String> {
+    if marks.iter().any(|mark| mark.kind == "color") {
+        extract::extract_for(doc, marks)
+    } else {
+        extract::extract_with(doc, record_paths)
+    }
+}
+
 fn open_path(
     pdfium: &Result<Pdfium, String>,
     memory: &mut MemoryFile,
@@ -211,12 +241,12 @@ fn open_path(
     record_paths: bool,
 ) -> Result<(Opened, Session), String> {
     let mut doc = Document::load(path).map_err(|e| format!("打不开 PDF: {e}"))?;
-    let mut extracted = extract::extract_with(&doc, record_paths)?;
     let marks: Vec<Fingerprint> = if apply_memory {
         memory.items.iter().map(|item| item.fingerprint()).collect()
     } else {
         Vec::new()
     };
+    let mut extracted = pull(&doc, record_paths, &marks)?;
     let hits = model::matching(&extracted.elements, &marks);
     let removed = hits.len();
     let output = model::output_path(path);
@@ -225,7 +255,7 @@ fn open_path(
         let edits = model::edits_of(&hits);
         crate::edit::apply(&mut doc, &edits)?;
         doc.save(&output).map_err(|e| format!("写入失败: {e}"))?;
-        extracted = extract::extract_with(&doc, record_paths)?;
+        extracted = pull(&doc, record_paths, &marks)?;
         saved = true;
     }
     let preview_file = if saved {
@@ -266,14 +296,18 @@ fn remove_marks(
     marks: &[Fingerprint],
     page: u32,
 ) -> Result<Updated, String> {
-    if session.stale {
-        let extracted = extract::extract(&session.doc)?;
+    let want_color = marks.iter().any(|mark| mark.kind == "color");
+    if session.stale || want_color {
+        let extracted = pull(&session.doc, true, marks)?;
         session.pages = extracted.pages;
         session.elements = extracted.elements;
         session.stale = false;
     }
     let hits = model::matching(&session.elements, marks);
     if hits.is_empty() {
+        if want_color {
+            return Err("这一份里没有 #f4767b.".to_string());
+        }
         return Err("当前选中在各页都没有可去掉的相同元素.".to_string());
     }
     let removed = hits.len();
@@ -289,7 +323,7 @@ fn remove_marks(
     model::save_memory(memory)?;
     session
         .elements
-        .retain(|elem| !marks.iter().any(|mark| model::same_mark(&elem.fingerprint(), mark)));
+        .retain(|elem| !marks.iter().any(|mark| model::hits(elem, mark)));
     session.stale = true;
     finish_edit(pdfium, session, memory, page, removed, remembered, true)
 }

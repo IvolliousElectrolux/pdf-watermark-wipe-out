@@ -23,6 +23,7 @@ struct Raw {
     dir_x: f32,
     dir_y: f32,
     font_size: f32,
+    paint: Option<[u8; 3]>,
 }
 
 struct PathRec {
@@ -34,6 +35,7 @@ struct PathRec {
     nw: f32,
     nh: f32,
     edit: Edit,
+    paint: Option<[u8; 3]>,
 }
 
 pub struct Extracted {
@@ -46,12 +48,30 @@ pub fn extract(doc: &Document) -> Result<Extracted, String> {
 }
 
 /// 点选的指纹里没有路径时, 不收集路径. 乐谱里的音符路径很多, 跳过能少做一大截.
+/// 颜色指纹会连路径和图片一起看, 并且只出现一页的这种颜色也留下.
 pub fn extract_for(doc: &Document, marks: &[crate::model::Fingerprint]) -> Result<Extracted, String> {
-    let record_paths = marks.iter().any(|mark| mark.kind == "path");
-    extract_with(doc, record_paths)
+    let want_color = marks.iter().any(|mark| mark.kind == "color");
+    let record_paths = want_color || marks.iter().any(|mark| mark.kind == "path");
+    extract_opts(doc, record_paths, want_color, false)
+}
+
+/// 这份 PDF 里有没有 `#f4767b`. 找到一处就停.
+pub fn file_has_mark_color(path: &std::path::Path) -> Result<bool, String> {
+    let doc = Document::load(path).map_err(|err| format!("打不开 PDF: {err}"))?;
+    let extracted = extract_opts(&doc, true, true, true)?;
+    Ok(extracted.elements.iter().any(|elem| elem.paint.is_some()))
 }
 
 pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extracted, String> {
+    extract_opts(doc, record_paths, false, false)
+}
+
+fn extract_opts(
+    doc: &Document,
+    record_paths: bool,
+    want_color: bool,
+    stop_early: bool,
+) -> Result<Extracted, String> {
     let pages = doc.get_pages();
     let mut page_geoms = Vec::with_capacity(pages.len());
     let mut elements = Vec::new();
@@ -78,6 +98,7 @@ pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extract
                     page_index,
                     0,
                     record_paths,
+                    want_color,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -95,6 +116,7 @@ pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extract
                     page_index,
                     0,
                     record_paths,
+                    want_color,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -103,6 +125,12 @@ pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extract
         }
         for item in merge_text(raw) {
             push_elem(&mut elements, page_index, &frame, item);
+        }
+        if stop_early
+            && (elements.iter().any(|elem| elem.paint.is_some())
+                || paths.iter().any(|path| path.paint.is_some()))
+        {
+            break;
         }
     }
     keep_repeated_paths(&mut elements, paths);
@@ -132,6 +160,7 @@ fn push_elem(out: &mut Vec<Elem>, page: u32, frame: &Frame, raw: Raw) {
         nw,
         nh,
         edits: raw.edits,
+        paint: raw.paint,
     });
 }
 
@@ -149,7 +178,7 @@ fn keep_repeated_paths(out: &mut Vec<Elem>, paths: Vec<PathRec>) {
             .get(&(path.content.clone(), bucket.0, bucket.1))
             .map(|s| s.len())
             .unwrap_or(0);
-        if pages_hit < 2 {
+        if pages_hit < 2 && path.paint.is_none() {
             continue;
         }
         out.push(Elem {
@@ -167,6 +196,7 @@ fn keep_repeated_paths(out: &mut Vec<Elem>, paths: Vec<PathRec>) {
             nw: path.nw,
             nh: path.nh,
             edits: vec![path.edit],
+            paint: path.paint,
         });
     }
 }
@@ -268,6 +298,7 @@ fn interpret(
     page: u32,
     depth: u32,
     record_paths: bool,
+    want_color: bool,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -426,6 +457,7 @@ fn interpret(
                             page,
                             depth,
                             record_paths,
+                            want_color,
                             visiting,
                             out,
                             paths,
@@ -492,6 +524,7 @@ fn paint_xobject(
     page: u32,
     depth: u32,
     record_paths: bool,
+    want_color: bool,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -528,6 +561,11 @@ fn paint_xobject(
             dir_x: 1.0,
             dir_y: 0.0,
             font_size: 0.0,
+            paint: if want_color && image_is_pink(stream) {
+                Some(crate::model::MARK_RGB)
+            } else {
+                None
+            },
         });
         return;
     }
@@ -559,7 +597,9 @@ fn paint_xobject(
     let page_area = frame.display_w * frame.display_h;
     let huge = bounds.w > frame.display_w * 0.82 && bounds.h > frame.display_h * 0.82
         || (page_area > 1.0 && bounds.area() / page_area > 0.72);
-    if huge {
+    // 颜色匹配要进到小表单里面, 只去掉这种颜色, 不把整块表单删掉.
+    let descend = huge || want_color;
+    if descend {
         let nested = with_form_resources(resources, &stream.dict, doc);
         if let Some(ops) = decode_owned(stream) {
             interpret(
@@ -571,7 +611,8 @@ fn paint_xobject(
                 frame,
                 page,
                 depth + 1,
-                record_paths,
+                record_paths || want_color,
+                want_color,
                 visiting,
                 out,
                 paths,
@@ -594,6 +635,7 @@ fn paint_xobject(
             dir_x: 1.0,
             dir_y: 0.0,
             font_size: 0.0,
+            paint: None,
         });
     }
     visiting.remove(&id);
@@ -651,6 +693,7 @@ fn finish_path(
             op: index,
             mode: EditMode::EndPath,
         },
+        paint: mark_paint(operator, g),
     });
 }
 
@@ -696,7 +739,35 @@ fn text_raw(
         dir_x: dx / len,
         dir_y: dy / len,
         font_size: text.font_size.max(1.0),
+        paint: text_paint(g),
     })
+}
+
+fn mark_paint(operator: &str, g: &GState) -> Option<[u8; 3]> {
+    let filled = matches!(operator, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
+    let stroked = matches!(operator, "S" | "s" | "B" | "B*" | "b" | "b*");
+    if filled {
+        let rgb = crate::model::rgb_bytes(g.fill);
+        if crate::model::near_mark_color(rgb) {
+            return Some(rgb);
+        }
+    }
+    if stroked {
+        let rgb = crate::model::rgb_bytes(g.stroke);
+        if crate::model::near_mark_color(rgb) {
+            return Some(rgb);
+        }
+    }
+    None
+}
+
+fn text_paint(g: &GState) -> Option<[u8; 3]> {
+    let fill = crate::model::rgb_bytes(g.fill);
+    if crate::model::near_mark_color(fill) {
+        return Some(fill);
+    }
+    let stroke = crate::model::rgb_bytes(g.stroke);
+    crate::model::near_mark_color(stroke).then_some(stroke)
 }
 
 fn show_string(doc: &Document, resources: &[Dictionary], text: &TextState, op: &Operation) -> (String, f32) {
@@ -777,6 +848,9 @@ fn merge_text(items: Vec<Raw>) -> Vec<Raw> {
                     prev.content = format!("text:{}", norm_text(&prev.preview));
                     prev.bounds = prev.bounds.union(item.bounds);
                     prev.edits.extend(item.edits);
+                    if prev.paint.is_none() {
+                        prev.paint = item.paint;
+                    }
                     continue;
                 }
             }
@@ -1774,6 +1848,159 @@ fn image_dict_and_data(buf: &[u8], subtype_at: usize) -> Option<(&[u8], &[u8])> 
     Some((dict, data))
 }
 
+fn image_is_pink(stream: &Stream) -> bool {
+    let data = if stream.dict.get(b"Filter").is_ok() {
+        stream
+            .get_plain_content()
+            .unwrap_or_else(|_| stream.content.clone())
+    } else {
+        stream.content.clone()
+    };
+    if data.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_has_pink(&data);
+    }
+    let Some(w) = dict_u32(&stream.dict, b"Width") else {
+        return false;
+    };
+    let Some(h) = dict_u32(&stream.dict, b"Height") else {
+        return false;
+    };
+    if w == 0 || h == 0 || w > 8000 || h > 8000 {
+        return false;
+    }
+    if dict_u32_either(&stream.dict, b"BitsPerComponent").unwrap_or(8) != 8 {
+        return false;
+    }
+    let colors = match dict_name(&stream.dict, b"ColorSpace").as_deref() {
+        Some(b"DeviceGray") | Some(b"G") => 1,
+        Some(b"DeviceCMYK") | Some(b"CMYK") => 4,
+        _ => 3,
+    };
+    let predictor = dict_u32_either(&stream.dict, b"Predictor").unwrap_or(1) as usize;
+    let row = match (w as usize).checked_mul(colors) {
+        Some(row) => row,
+        None => return false,
+    };
+    let samples = if predictor >= 10 {
+        match png_unfilter(&data, row, colors, h as usize) {
+            Some(samples) => samples,
+            None => return false,
+        }
+    } else if predictor == 2 {
+        match tiff_unpredict(&data, row, colors, h as usize) {
+            Some(samples) => samples,
+            None => return false,
+        }
+    } else if predictor == 1 {
+        let need = match row.checked_mul(h as usize) {
+            Some(need) => need,
+            None => return false,
+        };
+        if data.len() < need {
+            return false;
+        }
+        data[..need].to_vec()
+    } else {
+        return false;
+    };
+    samples_have_pink(colors, &samples)
+}
+
+fn jpeg_has_pink(data: &[u8]) -> bool {
+    let Ok(img) = image::load_from_memory(data) else {
+        return false;
+    };
+    if img.width() == 0 || img.height() == 0 || img.width() > 8000 || img.height() > 8000 {
+        return false;
+    }
+    let rgb = img.to_rgb8();
+    samples_have_pink(3, rgb.as_raw())
+}
+
+fn samples_have_pink(colors: usize, samples: &[u8]) -> bool {
+    if colors == 0 {
+        return false;
+    }
+    let n = samples.len() / colors;
+    if n == 0 {
+        return false;
+    }
+    let step = (n / 8000).max(1);
+    let mut seen = 0u32;
+    let mut pink = 0u32;
+    let mut ink = 0u32;
+    let mut i = 0;
+    while i < n {
+        let o = i * colors;
+        let rgb = match colors {
+            1 => {
+                let g = samples[o];
+                [g, g, g]
+            }
+            4 => cmyk_u8(
+                samples[o],
+                samples.get(o + 1).copied().unwrap_or(0),
+                samples.get(o + 2).copied().unwrap_or(0),
+                samples.get(o + 3).copied().unwrap_or(0),
+            ),
+            _ => [
+                samples[o],
+                samples.get(o + 1).copied().unwrap_or(0),
+                samples.get(o + 2).copied().unwrap_or(0),
+            ],
+        };
+        seen += 1;
+        let lo = rgb[0].min(rgb[1]).min(rgb[2]);
+        if lo < 245 {
+            ink += 1;
+        }
+        if crate::model::near_mark_color_image(rgb) {
+            pink += 1;
+        }
+        i += step;
+    }
+    if seen <= 64 {
+        return pink > 0;
+    }
+    pink >= 24 && pink * 2 >= ink.max(1)
+}
+
+fn cmyk_u8(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+    let c = f32::from(c) / 255.0;
+    let m = f32::from(m) / 255.0;
+    let y = f32::from(y) / 255.0;
+    let k = f32::from(k) / 255.0;
+    [
+        ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+        ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+        ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+    ]
+}
+
+fn dict_u32(dict: &Dictionary, key: &[u8]) -> Option<u32> {
+    let n = number(dict.get(key).ok()?)?;
+    (n >= 1.0).then_some(n as u32)
+}
+
+fn dict_u32_either(dict: &Dictionary, key: &[u8]) -> Option<u32> {
+    if let Some(n) = dict_u32(dict, key) {
+        return Some(n);
+    }
+    let parms = dict.get(b"DecodeParms").ok()?.as_dict().ok()?;
+    dict_u32(parms, key)
+}
+
+fn dict_name(dict: &Dictionary, key: &[u8]) -> Option<Vec<u8>> {
+    match dict.get(key).ok()? {
+        Object::Name(name) => Some(name.clone()),
+        Object::Array(items) => items.iter().find_map(|item| match item {
+            Object::Name(name) => Some(name.clone()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 fn decode_image(dict: &[u8], data: &[u8]) -> Option<Gray> {
     if data.starts_with(&[0xFF, 0xD8]) || filter_has(dict, b"DCTDecode") {
         let img = image::load_from_memory(data).ok()?;
@@ -2383,6 +2610,127 @@ mod tests {
             }
         }
         (w, h, pix)
+    }
+
+    #[test]
+    fn pink_color_matches_anywhere() {
+        use crate::model::{color_mark, hits};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let mut pink_px = Vec::new();
+        for _ in 0..4 {
+            pink_px.extend_from_slice(&[0xf4, 0x76, 0x7b]);
+        }
+        let img_pink = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            pink_px,
+        )));
+        let img_gray = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![40],
+        )));
+        let pink = 244.0_f32 / 255.0;
+        let mid = 118.0_f32 / 255.0;
+        let last = 123.0_f32 / 255.0;
+        let ops = vec![
+            op("rg", vec![Object::Real(pink), Object::Real(mid), Object::Real(last)]),
+            op("re", vec![30.into(), 30.into(), 80.into(), 24.into()]),
+            op("f", vec![]),
+            op("re", vec![300.into(), 500.into(), 40.into(), 40.into()]),
+            op("f", vec![]),
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 18.into()]),
+            op("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 80.into(), 200.into()]),
+            op("Tj", vec![Object::string_literal("Preview")]),
+            op("ET", vec![]),
+            op("rg", vec![0.into(), 0.into(), 0.into()]),
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 760.into()]),
+            op("Tj", vec![Object::string_literal("Sonata")]),
+            op("ET", vec![]),
+            op("rg", vec![1.into(), 0.into(), 0.into()]),
+            op("re", vec![10.into(), 700.into(), 20.into(), 12.into()]),
+            op("f", vec![]),
+            op("q", vec![]),
+            op("cm", vec![40.into(), 0.into(), 0.into(), 20.into(), 100.into(), 200.into()]),
+            op("Do", vec!["ImP".into()]),
+            op("Q", vec![]),
+            op("q", vec![]),
+            op("cm", vec![20.into(), 0.into(), 0.into(), 20.into(), 400.into(), 200.into()]),
+            op("Do", vec!["ImG".into()]),
+            op("Q", vec![]),
+        ];
+        let content = lopdf::content::Content { operations: ops };
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.encode().unwrap(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                "XObject" => dictionary! {
+                    "ImP" => Object::Reference(img_pink),
+                    "ImG" => Object::Reference(img_gray),
+                },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1,
+                "Kids" => vec![Object::Reference(page_id)],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mark = color_mark();
+        assert!(same_mark(&mark, &color_mark()));
+        let extracted = extract_for(&doc, &[mark.clone()]).unwrap();
+        let hits: Vec<_> = extracted.elements.iter().filter(|elem| hits(elem, &mark)).collect();
+        assert!(hits.len() >= 4, "两块路径, 一行字, 一张粉图, 实际 {}", hits.len());
+        assert!(hits.iter().any(|elem| elem.kind == ElemKind::Text && elem.content.contains("Preview")));
+        assert!(hits.iter().filter(|elem| elem.kind == ElemKind::Path).count() >= 2);
+        assert!(hits.iter().any(|elem| elem.kind == ElemKind::Image));
+        assert!(extracted.elements.iter().any(|elem| elem.content.contains("Sonata") && elem.paint.is_none()));
+        assert!(extracted
+            .elements
+            .iter()
+            .any(|elem| elem.kind == ElemKind::Image && elem.paint.is_none()));
+        let edits = crate::model::edits_of(&hits);
+        edit::apply(&mut doc, &edits).unwrap();
+        let again = extract_for(&doc, &[mark.clone()]).unwrap();
+        assert!(again.elements.iter().all(|elem| !hits(elem, &mark)));
+        assert_eq!(again.elements.iter().filter(|elem| elem.content.contains("Sonata")).count(), 1);
+        assert!(again.elements.iter().any(|elem| elem.kind == ElemKind::Image));
     }
 
 }

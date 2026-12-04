@@ -8,6 +8,39 @@ use serde::{Deserialize, Serialize};
 /// 位置容差, 约占页面的 0.8% (A4 上大约 5 pt).
 pub const POS_TOL: f32 = 0.008;
 
+/// 这套水印专用的颜色 `#f4767b`. 别的内容不用它.
+pub const MARK_RGB: [u8; 3] = [0xf4, 0x76, 0x7b];
+
+pub fn rgb_bytes(c: [f32; 3]) -> [u8; 3] {
+    c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// 矢量填色按通道 ±6, 够盖住 `rg` 写成三位小数时的舍入.
+pub fn near_mark_color(rgb: [u8; 3]) -> bool {
+    rgb[0].abs_diff(MARK_RGB[0]) <= 6
+        && rgb[1].abs_diff(MARK_RGB[1]) <= 6
+        && rgb[2].abs_diff(MARK_RGB[2]) <= 6
+}
+
+/// 图片像素放宽到 ±14, JPEG 会把纯色拉开一点.
+pub fn near_mark_color_image(rgb: [u8; 3]) -> bool {
+    rgb[0].abs_diff(MARK_RGB[0]) <= 14
+        && rgb[1].abs_diff(MARK_RGB[1]) <= 14
+        && rgb[2].abs_diff(MARK_RGB[2]) <= 14
+}
+
+pub fn color_mark() -> Fingerprint {
+    Fingerprint {
+        kind: "color".to_string(),
+        content: "color:f4767b".to_string(),
+        preview: "颜色 #f4767b".to_string(),
+        nx: 0.0,
+        ny: 0.0,
+        nw: 0.0,
+        nh: 0.0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElemKind {
     Text,
@@ -89,6 +122,8 @@ pub struct Elem {
     pub nw: f32,
     pub nh: f32,
     pub edits: Vec<Edit>,
+    /// 画出时用的 RGB. 只有 `#f4767b` 会记下来.
+    pub paint: Option<[u8; 3]>,
 }
 
 impl Elem {
@@ -123,11 +158,22 @@ impl Fingerprint {
 }
 
 pub fn same_mark(a: &Fingerprint, b: &Fingerprint) -> bool {
+    if a.kind == "color" || b.kind == "color" {
+        return a.kind == "color" && b.kind == "color" && a.content == b.content;
+    }
     a.content == b.content
         && (a.nx - b.nx).abs() <= POS_TOL
         && (a.ny - b.ny).abs() <= POS_TOL
         && size_near(a.nw, b.nw)
         && size_near(a.nh, b.nh)
+}
+
+/// 颜色指纹对上任何涂了 `#f4767b` 的元素, 不看位置和形状.
+pub fn hits(elem: &Elem, mark: &Fingerprint) -> bool {
+    if mark.kind == "color" {
+        return elem.paint.is_some_and(near_mark_color);
+    }
+    same_mark(&elem.fingerprint(), mark)
 }
 
 fn size_near(a: f32, b: f32) -> bool {
@@ -255,7 +301,7 @@ pub fn remember(file: &mut MemoryFile, fp: &Fingerprint) -> bool {
 pub(crate) fn matching<'a>(elements: &'a [Elem], marks: &[Fingerprint]) -> Vec<&'a Elem> {
     elements
         .iter()
-        .filter(|elem| marks.iter().any(|mark| same_mark(&elem.fingerprint(), mark)))
+        .filter(|elem| marks.iter().any(|mark| hits(elem, mark)))
         .collect()
 }
 

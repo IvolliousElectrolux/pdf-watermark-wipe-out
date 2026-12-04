@@ -76,6 +76,7 @@ pub struct WipeApp {
     class_file: usize,
     class_marks: Vec<Fingerprint>,
     class_note: String,
+    color_scan: bool,
     batch_report: Option<Arc<BatchReport>>,
     status: SharedString,
     busy: bool,
@@ -121,8 +122,9 @@ impl WipeApp {
             class_file: 0,
             class_marks: Vec::new(),
             class_note: String::new(),
+            color_scan: false,
             batch_report: None,
-            status: "按图片分类: 扫描目录, 几乎一样的水印并成一类. 点选示例后, 按相对路径写出这一类.".into(),
+            status: "按图片分类, 或按 #f4767b 直接匹配. 颜色不看位置和形状.".into(),
             busy: false,
             preview_error: None,
         }
@@ -147,7 +149,11 @@ impl WipeApp {
             }
             Evt::ScanProgress { done, total, name } => {
                 self.busy = true;
-                self.status = format!("正在按图片分类 {done}/{total}  {}", clip(&name, 48)).into();
+                self.status = if self.color_scan {
+                    format!("正在按 #f4767b 分类 {done}/{total}  {}", clip(&name, 48)).into()
+                } else {
+                    format!("正在按图片分类 {done}/{total}  {}", clip(&name, 48)).into()
+                };
             }
             Evt::Classes(scan) => {
                 self.busy = false;
@@ -167,11 +173,18 @@ impl WipeApp {
                         scan.reread
                     )
                 };
+                if self.color_scan {
+                    self.class_marks = vec![model::color_mark()];
+                    self.selection.clear();
+                    self.class_note = format!("按 #f4767b 匹配, 不看位置. {}", self.class_note);
+                }
                 self.classes = scan.classes;
                 self.batch_report = None;
                 if self.classes.is_empty() {
                     self.class_index = None;
-                    self.status = if failed > 0 {
+                    self.status = if self.color_scan && scan.reused + scan.reread > 0 {
+                        format!("没有找到 #f4767b. {}", self.class_note).into()
+                    } else if failed > 0 {
                         format!("没有可分类的 PDF, {failed} 个打不开. {}", self.class_note).into()
                     } else {
                         format!("这个目录里没有 PDF. {}", self.class_note).into()
@@ -343,7 +356,7 @@ impl WipeApp {
             if self
                 .selection
                 .iter()
-                .any(|mark| same_mark(&elem.fingerprint(), mark))
+                .any(|mark| model::hits(elem, mark))
             {
                 count += 1;
                 pages.insert(elem.page);
@@ -470,6 +483,7 @@ impl WipeApp {
         if self.busy {
             return;
         }
+        self.color_scan = false;
         self.class_src = src.clone();
         self.class_dst = dst.clone();
         self.classes.clear();
@@ -482,6 +496,49 @@ impl WipeApp {
         self.status = format!("正在按图片分类, 先统计 {}", src.display()).into();
         self.send(Cmd::ScanClasses { src, dst: self.class_dst.clone() });
         cx.notify();
+    }
+
+    fn start_color_scan(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Some((src, dst)) = pick_class_dirs() else {
+                return;
+            };
+            this.update(cx, |app, cx| app.begin_color_scan(src, dst, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn begin_color_scan(&mut self, src: PathBuf, dst: PathBuf, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.color_scan = true;
+        self.class_src = src.clone();
+        self.class_dst = dst.clone();
+        self.classes.clear();
+        self.class_index = None;
+        self.class_file = 0;
+        self.class_marks = vec![model::color_mark()];
+        self.selection.clear();
+        self.class_note.clear();
+        self.batch_report = None;
+        self.busy = true;
+        self.status = format!("正在按 #f4767b 分类, 先统计 {}", src.display()).into();
+        self.send(Cmd::ScanColor { src, dst: self.class_dst.clone() });
+        cx.notify();
+    }
+
+    fn wipe_color(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.source.is_none() {
+            return;
+        }
+        self.selection = vec![model::color_mark()];
+        self.recompute_matches();
+        self.remove_selected(cx);
     }
 
     fn class_prompt(&self) -> String {
@@ -777,7 +834,7 @@ impl WipeApp {
                 if self
                     .selection
                     .iter()
-                    .any(|item| same_mark(&elem.fingerprint(), item))
+                    .any(|item| model::hits(elem, item))
                 {
                     out.push(mark_of(elem, true));
                     if out.len() >= 400 {
@@ -1161,6 +1218,7 @@ impl Render for WipeApp {
                     .px_3()
                     .py_2()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .border_b_1()
@@ -1214,6 +1272,20 @@ impl Render for WipeApp {
                         "按图片分类",
                         !busy,
                         |this, _, cx| this.start_class_scan(cx),
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "color",
+                        "去除 #f4767b",
+                        has_file && !busy,
+                        |this, _, cx| this.wipe_color(cx),
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "color-class",
+                        "按颜色分类",
+                        !busy,
+                        |this, _, cx| this.start_color_scan(cx),
                         cx,
                     )),
             )
@@ -1465,7 +1537,7 @@ impl WipeApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(0x64748b))
-                                .child("单份 PDF 仍可用「去除并记住」. 整目录用「按图片分类」."),
+                                .child("单份用「去除 #f4767b」或点选后「去除并记住」. 整目录用「按颜色分类」或「按图片分类」."),
                         )
                     }),
             )
@@ -1620,15 +1692,23 @@ fn batch_report_view(report: Arc<BatchReport>) -> impl IntoElement {
 
 fn memory_row(item: MemoryItem, cx: &mut Context<WipeApp>) -> impl IntoElement {
     let id = item.id.clone();
-    let kind = model::ElemKind::parse(&item.kind)
-        .map(|kind| kind.label())
-        .unwrap_or(item.kind.as_str());
+    let kind = if item.kind == "color" {
+        "颜色"
+    } else {
+        model::ElemKind::parse(&item.kind)
+            .map(|kind| kind.label())
+            .unwrap_or(item.kind.as_str())
+    };
     let title = format!("{kind}  {}", clip(&item.preview, 18));
-    let place = format!(
-        "位置 {:.0}%, {:.0}%",
-        item.nx * 100.0,
-        item.ny * 100.0
-    );
+    let place = if item.kind == "color" {
+        "不看位置, 只看 #f4767b".to_string()
+    } else {
+        format!(
+            "位置 {:.0}%, {:.0}%",
+            item.nx * 100.0,
+            item.ny * 100.0
+        )
+    };
     div()
         .flex()
         .items_center()
