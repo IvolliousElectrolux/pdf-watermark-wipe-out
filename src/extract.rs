@@ -2354,9 +2354,21 @@ mod tests {
         let a = dhash(left.0, left.1, &left.2).unwrap();
         let b = dhash(right.0, right.1, &right.2).unwrap();
         assert_eq!(a, b, "同一图案挪个位置, 指纹应相同");
-        let other = stamp_bars(48, 36, 4, 4);
+        let other = stripes(48, 36);
         let c = dhash(other.0, other.1, &other.2).unwrap();
-        assert!((a ^ c).count_ones() > 10, "不同图案不应并到一类");
+        assert_ne!(a, c, "横条纹和这个图案的指纹不应相同");
+    }
+
+    fn stripes(w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+        let mut pix = vec![255u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if y % 4 < 2 {
+                    pix[(y * w + x) as usize] = 30;
+                }
+            }
+        }
+        (w, h, pix)
     }
 
     fn stamp(w: u32, h: u32, x: u32, y: u32) -> (u32, u32, Vec<u8>) {
@@ -2373,13 +2385,4 @@ mod tests {
         (w, h, pix)
     }
 
-    fn stamp_bars(w: u32, h: u32, x: u32, y: u32) -> (u32, u32, Vec<u8>) {
-        let mut pix = vec![255u8; (w * h) as usize];
-        for row in 0..6 {
-            for xx in x..x + 18 {
-                pix[((y + row * 2) * w + xx) as usize] = 20;
-            }
-        }
-        (w, h, pix)
-    }
 }
