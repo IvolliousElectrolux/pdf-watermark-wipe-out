@@ -122,7 +122,7 @@ impl WipeApp {
             class_marks: Vec::new(),
             class_note: String::new(),
             batch_report: None,
-            status: "按图片分类: 扫描目录, 相同图片归为一类. 点选示例后, 按相对路径写出这一类.".into(),
+            status: "按图片分类: 扫描目录, 几乎一样的水印并成一类. 点选示例后, 按相对路径写出这一类.".into(),
             busy: false,
             preview_error: None,
         }
@@ -152,11 +152,16 @@ impl WipeApp {
             Evt::Classes(scan) => {
                 self.busy = false;
                 let failed = scan.failed.len();
+                let joined = if scan.joined == 0 {
+                    String::new()
+                } else {
+                    format!(" 有 {} 种字节并进了相近的类.", scan.joined)
+                };
                 self.class_note = if scan.reread == 0 {
-                    format!("沿用 {}, 没有重读 PDF.", scan.cache_path.display())
+                    format!("沿用 {}, 没有重读 PDF.{joined}", scan.cache_path.display())
                 } else {
                     format!(
-                        "分类记在 {}. 沿用 {} 份, 新读 {} 份.",
+                        "分类记在 {}. 沿用 {} 份, 新读 {} 份.{joined}",
                         scan.cache_path.display(),
                         scan.reused,
                         scan.reread

@@ -1,6 +1,8 @@
-//! 按画出来的图片字节归类.
+//! 按画出来的图片归类.
 //!
-//! 一份 PDF 里如果有好几张图, 归到出现次数最多的那张. 两张图的文件因此会跟只含那张共用图的矢量文件放在同一类.
+//! 先按压缩后的字节分成精确类, 再把看起来几乎一样的并到一起
+//! (位置、分辨率或压缩方式不同, 图案接近即可).
+//! 一份 PDF 里如果有好几张图, 归到出现次数最多的那一类.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,8 @@ pub struct ClassScan {
     pub cache_path: PathBuf,
     pub reused: usize,
     pub reread: usize,
+    /// 被并进其他类的精确字节种数.
+    pub joined: usize,
 }
 
 pub(crate) struct ScannedFile {
@@ -55,7 +59,10 @@ pub fn scan(
         ));
     }
     let cache_path = dst.join(CACHE_NAME);
-    let cached = load_cache(&cache_path, src);
+    let LoadedCache {
+        files: cached,
+        prints: known_prints,
+    } = load_cache(&cache_path, src);
     let mut progress = progress;
     progress(0, total, "核对图片分类.json".to_string());
     let mut reused_files = Vec::new();
@@ -113,6 +120,7 @@ pub fn scan(
                 let next = &next;
                 let done = &done;
                 let cache_path = &cache_path;
+                let known_prints = &known_prints;
                 scope.spawn(move || {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +141,7 @@ pub fn scan(
                         }
                         if finished % 200 == 0 {
                             let guard = scanned.lock().expect("scan");
-                            let _ = save_cache(&cache_path, src, &guard);
+                            let _ = save_cache(cache_path, src, &guard, known_prints);
                         }
                     }
                 });
@@ -143,15 +151,84 @@ pub fn scan(
     let mut failed = failed.into_inner().expect("scan");
     failed.sort_by(|a, b| a.0.cmp(&b.0));
     let scanned = scanned.into_inner().expect("scan");
-    if let Err(err) = save_cache(&cache_path, src, &scanned) {
+    let mut progress = progress.into_inner().expect("scan");
+    let mut prints = known_prints;
+    let mut sample: HashMap<String, PathBuf> = HashMap::new();
+    for file in &scanned {
+        for image in &file.images {
+            if image.is_empty() {
+                continue;
+            }
+            sample.entry(image.clone()).or_insert_with(|| file.path.clone());
+        }
+    }
+    let missing: Vec<String> = sample
+        .keys()
+        .filter(|key| !prints.contains_key(*key))
+        .cloned()
+        .collect();
+    let miss_n = missing.len();
+    for (index, key) in missing.iter().enumerate() {
+        let name = sample
+            .get(key)
+            .and_then(|path| model::relative_under(path, src))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| key.clone());
+        progress(index, miss_n.max(1), format!("比对相近水印 {name}"));
+        let hex = sample.get(key).and_then(|path| {
+            let gray = crate::extract::gray_for_hash(path, key)?;
+            let bits = crate::extract::dhash(gray.w, gray.h, &gray.pix)?;
+            Some(format!("{bits:016x}"))
+        });
+        if let Some(hex) = hex {
+            prints.insert(key.clone(), hex);
+        }
+    }
+    let fold = fold_keys(&prints);
+    let joined = fold.iter().filter(|(key, id)| key != id).count();
+    let grouped: Vec<ScannedFile> = scanned
+        .iter()
+        .map(|file| {
+            let mut images = Vec::new();
+            for image in &file.images {
+                let id = fold.get(image).cloned().unwrap_or_else(|| image.clone());
+                if !images.contains(&id) {
+                    images.push(id);
+                }
+            }
+            ScannedFile {
+                path: file.path.clone(),
+                images,
+            }
+        })
+        .collect();
+    let mut classes = assign_classes(&grouped);
+    let mut variants: HashMap<String, usize> = HashMap::new();
+    for id in fold.values() {
+        *variants.entry(id.clone()).or_default() += 1;
+    }
+    for class in &mut classes {
+        let n = variants.get(&class.key).copied().unwrap_or(1);
+        if n > 1 {
+            class.label = format!("相近水印, {n} 种字节");
+        }
+    }
+    let mut stored = HashMap::new();
+    for key in sample.keys() {
+        if let Some(hex) = prints.get(key) {
+            stored.insert(key.clone(), hex.clone());
+        }
+    }
+    if let Err(err) = save_cache(&cache_path, src, &scanned, &stored) {
         failed.push((PathBuf::from(CACHE_NAME), err));
     }
     Ok(ClassScan {
-        classes: assign_classes(&scanned),
+        classes,
         failed,
         cache_path,
         reused,
         reread,
+        joined,
     })
 }
 
@@ -166,6 +243,8 @@ struct ClassCache {
     src: String,
     note: String,
     files: Vec<CachedPdf>,
+    #[serde(default)]
+    prints: Vec<CachedPrint>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -176,20 +255,46 @@ struct CachedPdf {
     images: Vec<String>,
 }
 
-fn load_cache(path: &Path, src: &Path) -> HashMap<String, CachedPdf> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return HashMap::new();
-    };
-    let Ok(file) = serde_json::from_slice::<ClassCache>(&bytes) else {
-        return HashMap::new();
-    };
-    if file.version != 1 || path_key(Path::new(&file.src)) != path_key(src) {
-        return HashMap::new();
-    }
-    file.files.into_iter().map(|item| (item.path.clone(), item)).collect()
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedPrint {
+    key: String,
+    dhash: String,
 }
 
-fn save_cache(path: &Path, src: &Path, files: &[ScannedFile]) -> Result<(), String> {
+struct LoadedCache {
+    files: HashMap<String, CachedPdf>,
+    prints: HashMap<String, String>,
+}
+
+fn empty_cache() -> LoadedCache {
+    LoadedCache {
+        files: HashMap::new(),
+        prints: HashMap::new(),
+    }
+}
+
+fn load_cache(path: &Path, src: &Path) -> LoadedCache {
+    let Ok(bytes) = std::fs::read(path) else {
+        return empty_cache();
+    };
+    let Ok(file) = serde_json::from_slice::<ClassCache>(&bytes) else {
+        return empty_cache();
+    };
+    if (file.version != 1 && file.version != 2) || path_key(Path::new(&file.src)) != path_key(src) {
+        return empty_cache();
+    }
+    LoadedCache {
+        files: file.files.into_iter().map(|item| (item.path.clone(), item)).collect(),
+        prints: file.prints.into_iter().map(|item| (item.key, item.dhash)).collect(),
+    }
+}
+
+fn save_cache(
+    path: &Path,
+    src: &Path,
+    files: &[ScannedFile],
+    prints: &HashMap<String, String>,
+) -> Result<(), String> {
     let mut entries = Vec::with_capacity(files.len());
     for file in files {
         let rel = model::relative_under(&file.path, src).unwrap_or_else(|| file.path.clone());
@@ -202,11 +307,20 @@ fn save_cache(path: &Path, src: &Path, files: &[ScannedFile]) -> Result<(), Stri
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut print_list: Vec<CachedPrint> = prints
+        .iter()
+        .map(|(key, dhash)| CachedPrint {
+            key: key.clone(),
+            dhash: dhash.clone(),
+        })
+        .collect();
+    print_list.sort_by(|a, b| a.key.cmp(&b.key));
     let body = ClassCache {
-        version: 1,
+        version: 2,
         src: src.to_string_lossy().into_owned(),
-        note: "按文件大小和修改时间沿用. 删掉这个文件会重新读取 PDF.".to_string(),
+        note: "按文件大小和修改时间沿用精确字节. prints 是相近水印的指纹. 删掉这个文件会重新读取 PDF.".to_string(),
         files: entries,
+        prints: print_list,
     };
     let bytes = serde_json::to_vec_pretty(&body).map_err(|err| format!("写分类记录失败: {err}"))?;
     if let Some(parent) = path.parent() {
@@ -250,6 +364,57 @@ fn path_key(path: &Path) -> String {
         .map(|rest| format!(r"\\{rest}"))
         .unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(&text).to_string());
     text.to_ascii_lowercase()
+}
+
+const NEAR_BITS: u32 = 10;
+
+/// 指纹足够近的精确字节钥匙收成同一类. 代表是这一组里字典序最小的钥匙.
+fn fold_keys(prints: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut keyed = Vec::new();
+    for (key, hex) in prints {
+        let Some(bits) = u64::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 16) else {
+            continue;
+        };
+        keyed.push((key.as_str(), bits));
+    }
+    let n = keyed.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (keyed[i].1 ^ keyed[j].1).count_ones() <= NEAR_BITS {
+                let mut a = i;
+                let mut b = j;
+                while parent[a] != a {
+                    parent[a] = parent[parent[a]];
+                    a = parent[a];
+                }
+                while parent[b] != b {
+                    parent[b] = parent[parent[b]];
+                    b = parent[b];
+                }
+                if a != b {
+                    parent[b] = a;
+                }
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let mut root = i;
+        while parent[root] != root {
+            parent[root] = parent[parent[root]];
+            root = parent[root];
+        }
+        groups.entry(root).or_default().push(i);
+    }
+    let mut out = HashMap::new();
+    for group in groups.into_values() {
+        let rep = group.iter().map(|index| keyed[*index].0).min().unwrap_or("");
+        for index in group {
+            out.insert(keyed[index].0.to_string(), rep.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn assign_classes(files: &[ScannedFile]) -> Vec<ImageClass> {
@@ -348,6 +513,33 @@ mod tests {
         assert_eq!(classes[1].key, "");
         assert_eq!(classes[1].sample, PathBuf::from("plain.pdf"));
         assert_eq!(classes[2].key, "Z");
+    }
+
+    #[test]
+    fn same_print_folds_two_byte_keys() {
+        let mut prints = HashMap::new();
+        prints.insert("bbb".into(), format!("{:016x}", 1u64));
+        prints.insert("aaa".into(), format!("{:016x}", 0u64));
+        prints.insert("ccc".into(), format!("{:016x}", u64::MAX));
+        let fold = fold_keys(&prints);
+        assert_eq!(fold.get("aaa").map(String::as_str), Some("aaa"));
+        assert_eq!(fold.get("bbb").map(String::as_str), Some("aaa"));
+        assert_eq!(fold.get("ccc").map(String::as_str), Some("ccc"));
+        let files = vec![file("a.pdf", &["aaa"]), file("b.pdf", &["bbb"]), file("c.pdf", &["ccc"])];
+        let grouped: Vec<ScannedFile> = files
+            .iter()
+            .map(|item| ScannedFile {
+                path: item.path.clone(),
+                images: item
+                    .images
+                    .iter()
+                    .map(|image| fold.get(image).cloned().unwrap_or_else(|| image.clone()))
+                    .collect(),
+            })
+            .collect();
+        let classes = assign_classes(&grouped);
+        assert_eq!(classes[0].files.len(), 2);
+        assert_eq!(classes[1].files.len(), 1);
     }
 
     #[test]

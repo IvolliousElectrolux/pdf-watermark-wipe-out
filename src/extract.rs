@@ -1072,6 +1072,21 @@ pub fn image_keys_of_path(path: &std::path::Path) -> Result<Vec<String>, String>
 
 fn keys_skipping_streams(file: &mut std::fs::File, file_len: u64) -> Result<Vec<String>, std::io::Error> {
     let mut keys = HashSet::new();
+    visit_image_streams(file, file_len, |_dict, bytes| {
+        keys.insert(fnv_hex(bytes));
+        false
+    })?;
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// 返回 true 则停止继续找.
+fn visit_image_streams(
+    file: &mut std::fs::File,
+    file_len: u64,
+    mut visit: impl FnMut(&[u8], &[u8]) -> bool,
+) -> Result<(), std::io::Error> {
     let mut at = 0u64;
     let mut file_pos = 0u64;
     let mut window = Vec::new();
@@ -1130,7 +1145,13 @@ fn keys_skipping_streams(file: &mut std::fs::File, file_len: u64) -> Result<Vec<
                     }
                 }
             }
-            LengthHit::Stream { data_at, length, is_image } => {
+            LengthHit::Stream {
+                data_at,
+                length,
+                is_image,
+                dict_start,
+                stream_at,
+            } => {
                 let data_pos = at + data_at as u64;
                 let end = match data_pos.checked_add(length as u64) {
                     Some(end) if end <= file_len => end,
@@ -1140,23 +1161,37 @@ fn keys_skipping_streams(file: &mut std::fs::File, file_len: u64) -> Result<Vec<
                         continue;
                     }
                 };
-                if is_image {
+                let stop = if is_image {
                     let bytes = read_span(file, &mut file_pos, at, &window, data_pos, length)?;
-                    keys.insert(fnv_hex(&bytes));
-                }
+                    let dict = if dict_start < stream_at && stream_at <= window.len() {
+                        window[dict_start..stream_at].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    visit(&dict, &bytes)
+                } else {
+                    false
+                };
                 jump_to(file, &mut file_pos, &mut at, &mut window, end)?;
+                if stop {
+                    break;
+                }
             }
         }
     }
-    let mut keys: Vec<_> = keys.into_iter().collect();
-    keys.sort();
-    Ok(keys)
+    Ok(())
 }
 
 enum LengthHit {
     Ignore { advance: usize },
     NeedMore,
-    Stream { data_at: usize, length: usize, is_image: bool },
+    Stream {
+        data_at: usize,
+        length: usize,
+        is_image: bool,
+        dict_start: usize,
+        stream_at: usize,
+    },
 }
 
 fn stream_at_length(window: &[u8], length_at: usize) -> LengthHit {
@@ -1222,6 +1257,8 @@ fn stream_at_length(window: &[u8], length_at: usize) -> LengthHit {
         data_at,
         length: value,
         is_image,
+        dict_start,
+        stream_at,
     }
 }
 
@@ -1665,6 +1702,418 @@ fn strip_named_do(content: &[u8], names: &HashSet<Vec<u8>>) -> (Vec<u8>, usize) 
     (out, removed)
 }
 
+pub struct Gray {
+    pub w: u32,
+    pub h: u32,
+    pub pix: Vec<u8>,
+}
+
+/// 按精确字节钥匙取出一张图, 解码成灰度. 解不了就返回 None, 该类保持原样.
+pub fn gray_for_hash(path: &std::path::Path, want: &str) -> Option<Gray> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len <= 1024 * 1024 {
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).ok()?;
+        return gray_for_hash_buf(&buf, want);
+    }
+    let mut found = None;
+    visit_image_streams(&mut file, file_len, |dict, bytes| {
+        if fnv_hex(bytes) != want {
+            return false;
+        }
+        found = decode_image(dict, bytes);
+        true
+    })
+    .ok()?;
+    found
+}
+
+pub(crate) fn gray_for_hash_buf(buf: &[u8], want: &str) -> Option<Gray> {
+    let mut i = 0;
+    while i + 8 < buf.len() {
+        let Some(rel) = memchr::memmem::find(&buf[i..], b"/Subtype") else {
+            break;
+        };
+        let at = i + rel;
+        let mut j = at + b"/Subtype".len();
+        j = skip_pdf_ws(buf, j);
+        if buf.get(j..).is_some_and(|rest| rest.starts_with(b"/Image")) {
+            let end = j + b"/Image".len();
+            if buf.get(end).is_none_or(|byte| !is_pdf_name(*byte)) {
+                if let Some((dict, data)) = image_dict_and_data(buf, at) {
+                    if fnv_hex(data) == want {
+                        return decode_image(dict, data);
+                    }
+                }
+            }
+        }
+        i = j.max(at + 8);
+    }
+    None
+}
+
+fn image_dict_and_data(buf: &[u8], subtype_at: usize) -> Option<(&[u8], &[u8])> {
+    let dict_from = subtype_at.saturating_sub(8192);
+    let dict_start = buf[dict_from..subtype_at]
+        .windows(2)
+        .rposition(|pair| pair == b"<<")
+        .map(|pos| dict_from + pos)?;
+    let after = subtype_at + b"/Subtype".len();
+    let stream_at = find_keyword(buf, b"stream", after, 8192)?;
+    let dict = &buf[dict_start..stream_at];
+    let length = direct_length(dict)?;
+    let mut data_at = stream_at + b"stream".len();
+    if buf.get(data_at) == Some(&b'\r') {
+        data_at += 1;
+    }
+    if buf.get(data_at) == Some(&b'\n') {
+        data_at += 1;
+    }
+    let data = buf.get(data_at..data_at.checked_add(length)?)?;
+    Some((dict, data))
+}
+
+fn decode_image(dict: &[u8], data: &[u8]) -> Option<Gray> {
+    if data.starts_with(&[0xFF, 0xD8]) || filter_has(dict, b"DCTDecode") {
+        let img = image::load_from_memory(data).ok()?;
+        if img.width() == 0 || img.height() == 0 || img.width() > 8000 || img.height() > 8000 {
+            return None;
+        }
+        let gray = img.to_luma8();
+        return Some(Gray {
+            w: gray.width(),
+            h: gray.height(),
+            pix: gray.into_raw(),
+        });
+    }
+    let raw = if filter_has(dict, b"FlateDecode") {
+        inflate(data)?
+    } else if filter_has(dict, b"DCTDecode") {
+        return None;
+    } else {
+        data.to_vec()
+    };
+    let w = pdf_nat(dict, b"/Width")? as u32;
+    let h = pdf_nat(dict, b"/Height")? as u32;
+    if w == 0 || h == 0 || w > 8000 || h > 8000 {
+        return None;
+    }
+    let bpc = pdf_nat(dict, b"/BitsPerComponent").unwrap_or(8);
+    if bpc != 8 {
+        return None;
+    }
+    let colors = pdf_nat(dict, b"/Colors").unwrap_or_else(|| colors_of(dict));
+    if colors == 0 || colors > 4 {
+        return None;
+    }
+    let predictor = pdf_nat(dict, b"/Predictor").unwrap_or(1);
+    let row = (w as usize).checked_mul(colors)?;
+    let samples = if predictor >= 10 {
+        png_unfilter(&raw, row, colors, h as usize)?
+    } else if predictor == 2 {
+        tiff_unpredict(&raw, row, colors, h as usize)?
+    } else if predictor == 1 {
+        let need = row.checked_mul(h as usize)?;
+        if raw.len() < need {
+            return None;
+        }
+        raw[..need].to_vec()
+    } else {
+        return None;
+    };
+    to_gray(w, h, colors, &samples)
+}
+
+fn filter_has(dict: &[u8], name: &[u8]) -> bool {
+    let Some(at) = memchr::memmem::find(dict, b"/Filter") else {
+        return false;
+    };
+    let end = (at + 80).min(dict.len());
+    dict[at..end].windows(name.len()).any(|item| item == name)
+}
+
+fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut zlib = flate2::read::ZlibDecoder::new(data);
+    if zlib.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+    out.clear();
+    let mut raw = flate2::read::DeflateDecoder::new(data);
+    raw.read_to_end(&mut out).ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+fn colors_of(dict: &[u8]) -> usize {
+    let Some(name) = name_after(dict, b"/ColorSpace") else {
+        return 3;
+    };
+    match name {
+        b"DeviceGray" | b"G" => 1,
+        b"DeviceCMYK" | b"CMYK" => 4,
+        _ => 3,
+    }
+}
+
+fn name_after<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut i = 0;
+    while i + key.len() < dict.len() {
+        let Some(rel) = memchr::memmem::find(&dict[i..], key) else {
+            return None;
+        };
+        let at = i + rel;
+        let end = at + key.len();
+        if dict.get(end).is_some_and(|byte| is_pdf_name(*byte)) {
+            i = end;
+            continue;
+        }
+        let mut j = skip_pdf_ws(dict, end);
+        if dict.get(j) == Some(&b'[') {
+            j = skip_pdf_ws(dict, j + 1);
+        }
+        if dict.get(j) != Some(&b'/') {
+            i = end;
+            continue;
+        }
+        j += 1;
+        let start = j;
+        while dict.get(j).is_some_and(|byte| is_pdf_name(*byte)) {
+            j += 1;
+        }
+        if j == start {
+            i = end;
+            continue;
+        }
+        return Some(&dict[start..j]);
+    }
+    None
+}
+
+fn pdf_nat(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + key.len() < dict.len() {
+        let Some(rel) = memchr::memmem::find(&dict[i..], key) else {
+            return None;
+        };
+        let at = i + rel;
+        let end = at + key.len();
+        if dict.get(end).is_some_and(|byte| is_pdf_name(*byte)) {
+            i = end;
+            continue;
+        }
+        let j = skip_pdf_ws(dict, end);
+        let mut k = j;
+        while dict.get(k).is_some_and(|byte| byte.is_ascii_digit()) {
+            k += 1;
+        }
+        if k == j {
+            i = end;
+            continue;
+        }
+        let after = skip_pdf_ws(dict, k);
+        if dict.get(after).is_some_and(|byte| byte.is_ascii_digit()) {
+            i = k;
+            continue;
+        }
+        return std::str::from_utf8(&dict[j..k]).ok()?.parse().ok();
+    }
+    None
+}
+
+fn png_unfilter(raw: &[u8], row: usize, colors: usize, height: usize) -> Option<Vec<u8>> {
+    if row == 0 || colors == 0 || height == 0 {
+        return None;
+    }
+    let stride = row + 1;
+    if raw.len() < stride * height {
+        return None;
+    }
+    let bpp = colors;
+    let mut out = vec![0u8; row * height];
+    let mut prev = vec![0u8; row];
+    for y in 0..height {
+        let filter = raw[y * stride];
+        let src = &raw[y * stride + 1..y * stride + 1 + row];
+        let dst = y * row;
+        for i in 0..row {
+            let x = src[i];
+            let a = if i >= bpp { out[dst + i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            let val = match filter {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(b),
+                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => x.wrapping_add(paeth(a, b, c)),
+                _ => return None,
+            };
+            out[dst + i] = val;
+        }
+        prev.copy_from_slice(&out[dst..dst + row]);
+    }
+    Some(out)
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let a = i16::from(a);
+    let b = i16::from(b);
+    let c = i16::from(c);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn tiff_unpredict(raw: &[u8], row: usize, colors: usize, height: usize) -> Option<Vec<u8>> {
+    let need = row.checked_mul(height)?;
+    if colors == 0 || raw.len() < need {
+        return None;
+    }
+    let mut out = raw[..need].to_vec();
+    for y in 0..height {
+        let base = y * row;
+        for i in colors..row {
+            out[base + i] = out[base + i].wrapping_add(out[base + i - colors]);
+        }
+    }
+    Some(out)
+}
+
+fn to_gray(w: u32, h: u32, colors: usize, samples: &[u8]) -> Option<Gray> {
+    let n = (w as usize).checked_mul(h as usize)?;
+    if samples.len() < n * colors {
+        return None;
+    }
+    let mut pix = vec![0u8; n];
+    for i in 0..n {
+        let o = i * colors;
+        pix[i] = match colors {
+            1 => samples[o],
+            4 => {
+                let c = f32::from(samples[o]) / 255.0;
+                let m = f32::from(samples[o + 1]) / 255.0;
+                let y = f32::from(samples[o + 2]) / 255.0;
+                let k = f32::from(samples[o + 3]) / 255.0;
+                let r = (1.0 - c) * (1.0 - k);
+                let g = (1.0 - m) * (1.0 - k);
+                let b = (1.0 - y) * (1.0 - k);
+                ((0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0) * 255.0) as u8
+            }
+            _ => {
+                let r = u16::from(samples[o]);
+                let g = u16::from(samples.get(o + 1).copied().unwrap_or(255));
+                let b = u16::from(samples.get(o + 2).copied().unwrap_or(255));
+                ((r * 77 + g * 150 + b * 29) / 256) as u8
+            }
+        };
+    }
+    Some(Gray { w, h, pix })
+}
+
+/// 裁掉四周底色后做成 8×8 差分指纹. 位置不同、分辨率接近的同一张水印会对上.
+pub(crate) fn dhash(w: u32, h: u32, pix: &[u8]) -> Option<u64> {
+    if w < 4 || h < 4 || pix.len() < (w as usize) * (h as usize) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = hash_rect(w, h, pix);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw < 4 || ch < 4 {
+        return None;
+    }
+    let mut samples = [0u8; 9 * 8];
+    let mut min_v = 255u8;
+    let mut max_v = 0u8;
+    for gy in 0..8 {
+        for gx in 0..9 {
+            let value = box_sample(pix, w, x0, y0, cw, ch, gx, gy);
+            samples[gy * 9 + gx] = value;
+            min_v = min_v.min(value);
+            max_v = max_v.max(value);
+        }
+    }
+    if u16::from(max_v) - u16::from(min_v) < 12 {
+        return None;
+    }
+    let mut bits = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            if samples[y * 9 + x] > samples[y * 9 + x + 1] {
+                bits |= 1 << (y * 8 + x);
+            }
+        }
+    }
+    Some(bits)
+}
+
+fn hash_rect(w: u32, h: u32, pix: &[u8]) -> (u32, u32, u32, u32) {
+    let bg = border_luma(w, h, pix);
+    let mut x0 = w;
+    let mut y0 = h;
+    let mut x1 = 0u32;
+    let mut y1 = 0u32;
+    let mut ink = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let value = pix[(y * w + x) as usize];
+            if (i16::from(value) - i16::from(bg)).unsigned_abs() <= 18 {
+                continue;
+            }
+            ink += 1;
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    let full = w.saturating_mul(h);
+    let area = x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0));
+    if ink < 16 || area < 16 || area * 10 > full * 7 {
+        return (0, 0, w, h);
+    }
+    (x0, y0, x1, y1)
+}
+
+fn border_luma(w: u32, h: u32, pix: &[u8]) -> u8 {
+    let corners = [
+        pix[0],
+        pix[(w - 1) as usize],
+        pix[((h - 1) * w) as usize],
+        pix[(h * w - 1) as usize],
+    ];
+    let sum: u16 = corners.iter().map(|item| u16::from(*item)).sum();
+    (sum / 4) as u8
+}
+
+fn box_sample(pix: &[u8], w: u32, x0: u32, y0: u32, cw: u32, ch: u32, gx: u32, gy: u32) -> u8 {
+    let xa = x0 + cw * gx / 9;
+    let xb = (x0 + cw * (gx + 1) / 9).max(xa + 1);
+    let ya = y0 + ch * gy / 8;
+    let yb = (y0 + ch * (gy + 1) / 8).max(ya + 1);
+    let mut sum = 0u32;
+    let mut n = 0u32;
+    for y in ya..yb.min(y0 + ch) {
+        for x in xa..xb.min(x0 + cw) {
+            sum += u32::from(pix[(y * w + x) as usize]);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        255
+    } else {
+        (sum / n) as u8
+    }
+}
+
 pub(crate) fn fnv_hex(data: &[u8]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in data {
@@ -1896,5 +2345,41 @@ mod tests {
         let skipped = keys_skipping_streams(&mut file, bytes.len() as u64).unwrap();
         assert_eq!(skipped, image_keys_in_file(&bytes));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shifted_stamp_keeps_the_same_print() {
+        let left = stamp(48, 36, 2, 3);
+        let right = stamp(48, 36, 20, 14);
+        let a = dhash(left.0, left.1, &left.2).unwrap();
+        let b = dhash(right.0, right.1, &right.2).unwrap();
+        assert_eq!(a, b, "同一图案挪个位置, 指纹应相同");
+        let other = stamp_bars(48, 36, 4, 4);
+        let c = dhash(other.0, other.1, &other.2).unwrap();
+        assert!((a ^ c).count_ones() > 10, "不同图案不应并到一类");
+    }
+
+    fn stamp(w: u32, h: u32, x: u32, y: u32) -> (u32, u32, Vec<u8>) {
+        let mut pix = vec![255u8; (w * h) as usize];
+        for yy in y..y + 14 {
+            for xx in x..x + 10 {
+                let edge = xx == x || xx == x + 9 || yy == y || yy == y + 13;
+                let bar = xx > x + 3 && yy > y + 5 && yy < y + 9;
+                if edge || bar {
+                    pix[(yy * w + xx) as usize] = 36;
+                }
+            }
+        }
+        (w, h, pix)
+    }
+
+    fn stamp_bars(w: u32, h: u32, x: u32, y: u32) -> (u32, u32, Vec<u8>) {
+        let mut pix = vec![255u8; (w * h) as usize];
+        for row in 0..6 {
+            for xx in x..x + 18 {
+                pix[((y + row * 2) * w + xx) as usize] = 20;
+            }
+        }
+        (w, h, pix)
     }
 }
