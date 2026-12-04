@@ -10,15 +10,22 @@ use crate::model::{self, Elem, Fingerprint, MemoryFile, MemoryItem, PageGeom};
 use crate::pdfium_lib;
 
 pub enum Cmd {
-    Open(PathBuf),
+    Open {
+        path: PathBuf,
+        apply_memory: bool,
+        record_paths: bool,
+    },
     Render { page: u32 },
     Remove { marks: Vec<Fingerprint>, page: u32 },
     SaveAs { path: PathBuf, page: u32 },
     Forget(String),
-    Batch {
+    ScanClasses { src: PathBuf, dst: PathBuf },
+    ApplyClass {
         src: PathBuf,
         dst: PathBuf,
-        recursive: bool,
+        files: Vec<PathBuf>,
+        marks: Vec<Fingerprint>,
+        note: String,
     },
 }
 
@@ -61,7 +68,13 @@ pub enum Evt {
         total: usize,
         name: String,
     },
-    BatchDone(crate::batch::BatchReport),
+    ScanProgress {
+        done: usize,
+        total: usize,
+        name: String,
+    },
+    Classes(crate::group::ClassScan),
+    ClassDone(crate::batch::BatchReport),
 }
 
 struct Session {
@@ -71,6 +84,8 @@ struct Session {
     preview_file: PathBuf,
     pages: Vec<PageGeom>,
     elements: Vec<Elem>,
+    /// 去掉元素后没有重新解析, 操作下标已经对不上内容流.
+    stale: bool,
 }
 
 pub fn start() -> (async_channel::Sender<Cmd>, async_channel::Receiver<Evt>) {
@@ -100,7 +115,12 @@ fn worker(rx: async_channel::Receiver<Cmd>, tx: async_channel::Sender<Evt>) {
                 }
                 let _ = tx.send_blocking(Evt::Memory(memory.items.clone()));
             }
-            Cmd::Open(path) => match open_path(&pdfium, &mut memory, &path) {
+            Cmd::Open {
+                path,
+                apply_memory,
+                record_paths,
+            } => match open_path(&pdfium, &mut memory, &path, apply_memory, record_paths)
+            {
                 Ok((opened, next)) => {
                     session = Some(next);
                     let _ = tx.send_blocking(Evt::Opened(opened));
@@ -142,15 +162,38 @@ fn worker(rx: async_channel::Receiver<Cmd>, tx: async_channel::Sender<Evt>) {
                     }
                 }
             }
-            Cmd::Batch {
+            Cmd::ScanClasses { src, dst } => {
+                let progress_tx = tx.clone();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::group::scan(&src, &dst, |done, total, name| {
+                        let _ = progress_tx.send_blocking(Evt::ScanProgress { done, total, name });
+                    })
+                }));
+                match result {
+                    Ok(Ok(scan)) => {
+                        let _ = tx.send_blocking(Evt::Classes(scan));
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send_blocking(Evt::Failed(err));
+                    }
+                    Err(_) => {
+                        let _ = tx.send_blocking(Evt::Failed(
+                            "分类扫描中断了, 可以再试一次.".to_string(),
+                        ));
+                    }
+                }
+            }
+            Cmd::ApplyClass {
                 src,
                 dst,
-                recursive,
-            } => match crate::batch::run(&memory, &src, &dst, recursive, |done, total, name| {
+                files,
+                marks,
+                note,
+            } => match crate::batch::apply_files(&files, &src, &dst, &marks, &note, |done, total, name| {
                 let _ = tx.send_blocking(Evt::BatchProgress { done, total, name });
             }) {
                 Ok(report) => {
-                    let _ = tx.send_blocking(Evt::BatchDone(report));
+                    let _ = tx.send_blocking(Evt::ClassDone(report));
                 }
                 Err(err) => {
                     let _ = tx.send_blocking(Evt::Failed(err));
@@ -164,10 +207,16 @@ fn open_path(
     pdfium: &Result<Pdfium, String>,
     memory: &mut MemoryFile,
     path: &Path,
+    apply_memory: bool,
+    record_paths: bool,
 ) -> Result<(Opened, Session), String> {
     let mut doc = Document::load(path).map_err(|e| format!("打不开 PDF: {e}"))?;
-    let mut extracted = extract::extract(&doc)?;
-    let marks: Vec<Fingerprint> = memory.items.iter().map(|item| item.fingerprint()).collect();
+    let mut extracted = extract::extract_with(&doc, record_paths)?;
+    let marks: Vec<Fingerprint> = if apply_memory {
+        memory.items.iter().map(|item| item.fingerprint()).collect()
+    } else {
+        Vec::new()
+    };
     let hits = model::matching(&extracted.elements, &marks);
     let removed = hits.len();
     let output = model::output_path(path);
@@ -176,7 +225,7 @@ fn open_path(
         let edits = model::edits_of(&hits);
         crate::edit::apply(&mut doc, &edits)?;
         doc.save(&output).map_err(|e| format!("写入失败: {e}"))?;
-        extracted = extract::extract(&doc)?;
+        extracted = extract::extract_with(&doc, record_paths)?;
         saved = true;
     }
     let preview_file = if saved {
@@ -205,6 +254,7 @@ fn open_path(
         preview_file,
         pages: extracted.pages,
         elements: extracted.elements,
+        stale: false,
     };
     Ok((opened, session))
 }
@@ -216,11 +266,19 @@ fn remove_marks(
     marks: &[Fingerprint],
     page: u32,
 ) -> Result<Updated, String> {
+    if session.stale {
+        let extracted = extract::extract(&session.doc)?;
+        session.pages = extracted.pages;
+        session.elements = extracted.elements;
+        session.stale = false;
+    }
     let hits = model::matching(&session.elements, marks);
     if hits.is_empty() {
         return Err("当前选中在各页都没有可去掉的相同元素.".to_string());
     }
+    let removed = hits.len();
     let edits = model::edits_of(&hits);
+    drop(hits);
     crate::edit::apply(&mut session.doc, &edits)?;
     let mut remembered = 0;
     for mark in marks {
@@ -229,7 +287,11 @@ fn remove_marks(
         }
     }
     model::save_memory(memory)?;
-    finish_edit(pdfium, session, memory, page, hits.len(), remembered, true)
+    session
+        .elements
+        .retain(|elem| !marks.iter().any(|mark| model::same_mark(&elem.fingerprint(), mark)));
+    session.stale = true;
+    finish_edit(pdfium, session, memory, page, removed, remembered, true)
 }
 
 fn save_as(
@@ -282,9 +344,6 @@ fn finish_edit(
             .map_err(|e| format!("写入失败: {e}"))?;
         session.preview_file = session.output.clone();
     }
-    let extracted = extract::extract(&session.doc)?;
-    session.pages = extracted.pages;
-    session.elements = extracted.elements;
     let page = page.min(session.pages.len().saturating_sub(1) as u32);
     let (image, preview_error) = match render_file(pdfium, &session.preview_file, page) {
         Ok(image) => (Some(image), None),

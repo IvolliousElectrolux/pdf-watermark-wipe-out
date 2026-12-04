@@ -3,8 +3,12 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -17,18 +21,24 @@ jobs:
             asset: windows-x64
             pdfium: win-x64
             bin: pdf-watermark-wipe-out.exe
+            cli: pdf-watermark-wipe-outc.exe
+            cli_out: pdf-watermark-wipe-out.com
             lib: pdfium.dll
           - os: macos-14
             target: aarch64-apple-darwin
             asset: macos-arm64
             pdfium: mac-arm64
             bin: pdf-watermark-wipe-out
+            cli: pdf-watermark-wipe-outc
+            cli_out: pdf-watermark-wipe-outc
             lib: libpdfium.dylib
           - os: macos-14
             target: x86_64-apple-darwin
             asset: macos-x64
             pdfium: mac-x64
             bin: pdf-watermark-wipe-out
+            cli: pdf-watermark-wipe-outc
+            cli_out: pdf-watermark-wipe-outc
             lib: libpdfium.dylib
     runs-on: ${{ matrix.os }}
     steps:
@@ -37,10 +47,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.asset }}
+
+      - name: Format
+        if: matrix.asset == 'windows-x64'
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: matrix.asset == 'windows-x64'
+        continue-on-error: true
+        run: cargo clippy --all-targets --target ${{ matrix.target }} -- -W clippy::all
 
       - name: Test
         if: matrix.asset != 'macos-x64'
@@ -57,8 +78,9 @@ jobs:
           STAGE="pdf-watermark-wipe-out-${VER}-${{ matrix.asset }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$STAGE/${{ matrix.cli_out }}"
           if [ "${{ runner.os }}" = "macOS" ]; then
-            chmod +x "$STAGE/${{ matrix.bin }}"
+            chmod +x "$STAGE/${{ matrix.bin }}" "$STAGE/${{ matrix.cli_out }}"
           fi
 
           curl -fsSL -o pdfium.tgz \
@@ -82,3 +104,23 @@ jobs:
           name: ${{ env.STAGE }}
           path: ${{ env.STAGE }}.zip
           if-no-files-found: error
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="按相同图片把目录里的 PDF 归类, 窗口程序不再带控制台. Windows 命令行入口是 pdf-watermark-wipe-out.com."
+          for i in $(seq 1 20); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES" && break
+            echo "waiting for release $TAG ($i)"
+            sleep 10
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "${STAGE}.zip" --clobber

@@ -3,6 +3,7 @@
 //! 整页大的 Form 会拆开往下看. 小的 Form (常见的水印图章) 整块当成一个元素.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 
 use lopdf::{
     content::{Content, Operation},
@@ -41,6 +42,16 @@ pub struct Extracted {
 }
 
 pub fn extract(doc: &Document) -> Result<Extracted, String> {
+    extract_with(doc, true)
+}
+
+/// 点选的指纹里没有路径时, 不收集路径. 乐谱里的音符路径很多, 跳过能少做一大截.
+pub fn extract_for(doc: &Document, marks: &[crate::model::Fingerprint]) -> Result<Extracted, String> {
+    let record_paths = marks.iter().any(|mark| mark.kind == "path");
+    extract_with(doc, record_paths)
+}
+
+pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extracted, String> {
     let pages = doc.get_pages();
     let mut page_geoms = Vec::with_capacity(pages.len());
     let mut elements = Vec::new();
@@ -66,6 +77,7 @@ pub fn extract(doc: &Document) -> Result<Extracted, String> {
                     &frame,
                     page_index,
                     0,
+                    record_paths,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -82,6 +94,7 @@ pub fn extract(doc: &Document) -> Result<Extracted, String> {
                     &frame,
                     page_index,
                     0,
+                    record_paths,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -254,6 +267,7 @@ fn interpret(
     frame: &Frame,
     page: u32,
     depth: u32,
+    record_paths: bool,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -411,6 +425,7 @@ fn interpret(
                             frame,
                             page,
                             depth,
+                            record_paths,
                             visiting,
                             out,
                             paths,
@@ -418,6 +433,9 @@ fn interpret(
                     }
                 }
             }
+            "m" | "l" | "c" | "v" | "y" | "h" | "re" | "n" | "S" | "s" | "f" | "F" | "f*" | "B"
+            | "B*" | "b" | "b*"
+                if !record_paths => {}
             "m" if nums.len() >= 2 => {
                 let p = (nums[0], nums[1]);
                 path.pts.push(p);
@@ -473,6 +491,7 @@ fn paint_xobject(
     frame: &Frame,
     page: u32,
     depth: u32,
+    record_paths: bool,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -494,8 +513,7 @@ fn paint_xobject(
         if bounds.area() < 1.0 {
             return;
         }
-        let bytes = stream.get_plain_content().unwrap_or_else(|_| stream.content.clone());
-        let hash = fnv_hex(&bytes);
+        let hash = fnv_hex(&stream.content);
         out.push(Raw {
             kind: ElemKind::Image,
             content: format!("image:{hash}"),
@@ -553,6 +571,7 @@ fn paint_xobject(
                 frame,
                 page,
                 depth + 1,
+                record_paths,
                 visiting,
                 out,
                 paths,
@@ -998,7 +1017,655 @@ fn push_color(buf: &mut Vec<u8>, rgb: [f32; 3]) {
     }
 }
 
-fn fnv_hex(data: &[u8]) -> String {
+/// 只在文件字节里找图片流, 不建立整份 PDF 的对象图.
+pub fn image_keys_in_file(buf: &[u8]) -> Vec<String> {
+    let mut keys = HashSet::new();
+    let mut i = 0;
+    while i + 8 < buf.len() {
+        let Some(rel) = memchr::memmem::find(&buf[i..], b"/Subtype") else {
+            break;
+        };
+        let at = i + rel;
+        let mut j = at + b"/Subtype".len();
+        j = skip_pdf_ws(buf, j);
+        if buf.get(j..).is_some_and(|rest| rest.starts_with(b"/Image")) {
+            let end = j + b"/Image".len();
+            let boundary = buf.get(end).is_none_or(|byte| !is_pdf_name(*byte));
+            if boundary {
+                if let Some(hash) = hash_image_stream(buf, at) {
+                    keys.insert(hash);
+                }
+            }
+        }
+        i = j.max(at + 8);
+    }
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort();
+    keys
+}
+
+/// 大文件按 `/Length` 跳过非图片流, 只把图片字节读进来.
+pub fn image_keys_of_path(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut file = std::fs::File::open(path).map_err(|err| format!("读不了 PDF: {err}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("读不了 PDF: {err}"))?
+        .len();
+    if file_len <= 1024 * 1024 {
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|err| format!("读不了 PDF: {err}"))?;
+        return Ok(image_keys_in_file(&buf));
+    }
+    match keys_skipping_streams(&mut file, file_len) {
+        Ok(keys) => Ok(keys),
+        Err(_) => {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|err| format!("读不了 PDF: {err}"))?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|err| format!("读不了 PDF: {err}"))?;
+            Ok(image_keys_in_file(&buf))
+        }
+    }
+}
+
+fn keys_skipping_streams(file: &mut std::fs::File, file_len: u64) -> Result<Vec<String>, std::io::Error> {
+    let mut keys = HashSet::new();
+    let mut at = 0u64;
+    let mut file_pos = 0u64;
+    let mut window = Vec::new();
+    loop {
+        if at >= file_len {
+            break;
+        }
+        fill_window(file, &mut file_pos, file_len, at, &mut window)?;
+        if window.is_empty() {
+            break;
+        }
+        let eof = at + window.len() as u64 >= file_len;
+        let limit = if eof {
+            window.len()
+        } else {
+            window.len().saturating_sub(8192)
+        };
+        if limit < 8 {
+            break;
+        }
+        let Some(rel) = memchr::memmem::find(&window[..limit], b"/Length") else {
+            let keep = 16384.min(window.len());
+            let drop_n = window.len() - keep;
+            if drop_n == 0 {
+                break;
+            }
+            window.drain(..drop_n);
+            at += drop_n as u64;
+            continue;
+        };
+        match stream_at_length(&window, rel) {
+            LengthHit::Ignore { advance } => {
+                let step = advance.max(1);
+                let next = rel + step;
+                if next >= window.len() {
+                    at += window.len() as u64;
+                    window.clear();
+                } else {
+                    window.drain(..next);
+                    at += next as u64;
+                }
+            }
+            LengthHit::NeedMore => {
+                let keep_from = rel.saturating_sub(8192);
+                if keep_from == 0 && window.len() >= 1024 * 1024 {
+                    window.drain(..rel + 7);
+                    at += (rel as u64) + 7;
+                } else if keep_from == 0 && eof {
+                    window.drain(..rel + 7);
+                    at += (rel as u64) + 7;
+                } else {
+                    window.drain(..keep_from);
+                    at += keep_from as u64;
+                    if keep_from == 0 {
+                        break;
+                    }
+                }
+            }
+            LengthHit::Stream { data_at, length, is_image } => {
+                let data_pos = at + data_at as u64;
+                let end = match data_pos.checked_add(length as u64) {
+                    Some(end) if end <= file_len => end,
+                    _ => {
+                        window.drain(..rel + 7);
+                        at += (rel as u64) + 7;
+                        continue;
+                    }
+                };
+                if is_image {
+                    let bytes = read_span(file, &mut file_pos, at, &window, data_pos, length)?;
+                    keys.insert(fnv_hex(&bytes));
+                }
+                jump_to(file, &mut file_pos, &mut at, &mut window, end)?;
+            }
+        }
+    }
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort();
+    Ok(keys)
+}
+
+enum LengthHit {
+    Ignore { advance: usize },
+    NeedMore,
+    Stream { data_at: usize, length: usize, is_image: bool },
+}
+
+fn stream_at_length(window: &[u8], length_at: usize) -> LengthHit {
+    let rest = &window[length_at..];
+    let mut j = b"/Length".len();
+    if rest.get(j).is_some_and(|byte| is_pdf_name(*byte)) {
+        return LengthHit::Ignore { advance: 7 };
+    }
+    if rest.len() < j + 1 {
+        return LengthHit::NeedMore;
+    }
+    j = skip_pdf_ws(rest, j);
+    let start = j;
+    while rest.get(j).is_some_and(|byte| byte.is_ascii_digit()) {
+        j += 1;
+    }
+    if j == start {
+        return LengthHit::Ignore { advance: 7 };
+    }
+    if j >= rest.len() {
+        return LengthHit::NeedMore;
+    }
+    let Some(value) = std::str::from_utf8(&rest[start..j])
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+    else {
+        return LengthHit::Ignore { advance: 7 };
+    };
+    let k = skip_pdf_ws(rest, j);
+    if k >= rest.len() {
+        return LengthHit::NeedMore;
+    }
+    if rest.get(k).is_some_and(|byte| byte.is_ascii_digit()) {
+        return LengthHit::Ignore { advance: 7 };
+    }
+    let horizon = rest.len().min(j + 8192);
+    let Some(stream_rel) = find_keyword(rest, b"stream", j, horizon - j) else {
+        if rest.len() < j + 8192 {
+            return LengthHit::NeedMore;
+        }
+        return LengthHit::Ignore { advance: 7 };
+    };
+    let stream_at = length_at + stream_rel;
+    let mut data_at = stream_at + b"stream".len();
+    if window.get(data_at) == Some(&b'\r') {
+        data_at += 1;
+        if window.get(data_at) == Some(&b'\n') {
+            data_at += 1;
+        }
+    } else if window.get(data_at) == Some(&b'\n') {
+        data_at += 1;
+    } else if data_at >= window.len() {
+        return LengthHit::NeedMore;
+    }
+    let dict_from = length_at.saturating_sub(8192);
+    let dict_start = window[dict_from..length_at]
+        .windows(2)
+        .rposition(|pair| pair == b"<<")
+        .map(|pos| dict_from + pos)
+        .unwrap_or(dict_from);
+    let is_image = dict_has_image(&window[dict_start..stream_at]);
+    LengthHit::Stream {
+        data_at,
+        length: value,
+        is_image,
+    }
+}
+
+fn dict_has_image(dict: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 8 < dict.len() {
+        let Some(rel) = memchr::memmem::find(&dict[i..], b"/Subtype") else {
+            break;
+        };
+        let at = i + rel;
+        let mut j = at + b"/Subtype".len();
+        j = skip_pdf_ws(dict, j);
+        if dict.get(j..).is_some_and(|rest| rest.starts_with(b"/Image")) {
+            let end = j + b"/Image".len();
+            if dict.get(end).is_none_or(|byte| !is_pdf_name(*byte)) {
+                return true;
+            }
+        }
+        i = j.max(at + 8);
+    }
+    false
+}
+
+const BIG_GAP: u64 = 8 * 1024 * 1024;
+
+fn fill_window(
+    file: &mut std::fs::File,
+    file_pos: &mut u64,
+    file_len: u64,
+    at: u64,
+    window: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    let want: usize = 1024 * 1024;
+    if window.len() >= 64 * 1024 || at + window.len() as u64 >= file_len {
+        return Ok(());
+    }
+    let room = want.saturating_sub(window.len());
+    let available = (file_len - at - window.len() as u64) as usize;
+    let n = room.min(available);
+    if n == 0 {
+        return Ok(());
+    }
+    let read_at = at + window.len() as u64;
+    position(file, file_pos, read_at)?;
+    let start = window.len();
+    window.resize(start + n, 0);
+    file.read_exact(&mut window[start..])?;
+    *file_pos += n as u64;
+    Ok(())
+}
+
+fn read_span(
+    file: &mut std::fs::File,
+    file_pos: &mut u64,
+    at: u64,
+    window: &[u8],
+    data_pos: u64,
+    length: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = vec![0u8; length];
+    let window_end = at + window.len() as u64;
+    let mut filled = 0usize;
+    if data_pos < window_end {
+        let start = (data_pos - at) as usize;
+        let take = (window.len() - start).min(length);
+        out[..take].copy_from_slice(&window[start..start + take]);
+        filled = take;
+    }
+    if filled < length {
+        let from = data_pos + filled as u64;
+        position(file, file_pos, from)?;
+        file.read_exact(&mut out[filled..])?;
+        *file_pos += (length - filled) as u64;
+    }
+    Ok(out)
+}
+
+fn jump_to(
+    file: &mut std::fs::File,
+    file_pos: &mut u64,
+    at: &mut u64,
+    window: &mut Vec<u8>,
+    target: u64,
+) -> Result<(), std::io::Error> {
+    let window_end = *at + window.len() as u64;
+    if target <= window_end {
+        let drop_n = (target - *at) as usize;
+        window.drain(..drop_n);
+        *at = target;
+        return Ok(());
+    }
+    window.clear();
+    position(file, file_pos, target)?;
+    *at = target;
+    Ok(())
+}
+
+fn position(file: &mut std::fs::File, file_pos: &mut u64, target: u64) -> Result<(), std::io::Error> {
+    if *file_pos == target {
+        return Ok(());
+    }
+    if target > *file_pos && target - *file_pos < BIG_GAP {
+        let mut left = target - *file_pos;
+        let mut junk = vec![0u8; 1024 * 1024];
+        while left > 0 {
+            let n = (left as usize).min(junk.len());
+            file.read_exact(&mut junk[..n])?;
+            *file_pos += n as u64;
+            left -= n as u64;
+        }
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(target))?;
+    *file_pos = target;
+    Ok(())
+}
+
+fn hash_image_stream(buf: &[u8], subtype_at: usize) -> Option<String> {
+    let dict_from = subtype_at.saturating_sub(8192);
+    let dict_start = buf[dict_from..subtype_at]
+        .windows(2)
+        .rposition(|pair| pair == b"<<")
+        .map(|pos| dict_from + pos)?;
+    let after = subtype_at + b"/Subtype".len();
+    let stream_at = find_keyword(buf, b"stream", after, 8192)?;
+    let dict = &buf[dict_start..stream_at];
+    let length = direct_length(dict)?;
+    let mut data_at = stream_at + b"stream".len();
+    if buf.get(data_at) == Some(&b'\r') {
+        data_at += 1;
+    }
+    if buf.get(data_at) == Some(&b'\n') {
+        data_at += 1;
+    }
+    let data = buf.get(data_at..data_at.checked_add(length)?)?;
+    Some(fnv_hex(data))
+}
+
+fn direct_length(dict: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 7 < dict.len() {
+        if dict[i..].starts_with(b"/Length") {
+            let mut j = i + b"/Length".len();
+            if dict.get(j).is_some_and(|byte| is_pdf_name(*byte)) {
+                i += 7;
+                continue;
+            }
+            j = skip_pdf_ws(dict, j);
+            let start = j;
+            while dict.get(j).is_some_and(|byte| byte.is_ascii_digit()) {
+                j += 1;
+            }
+            if j == start {
+                i += 7;
+                continue;
+            }
+            let value = std::str::from_utf8(&dict[start..j]).ok()?.parse::<usize>().ok()?;
+            let k = skip_pdf_ws(dict, j);
+            let indirect = dict.get(k).is_some_and(|byte| byte.is_ascii_digit());
+            if !indirect {
+                return Some(value);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_keyword(buf: &[u8], keyword: &[u8], from: usize, window: usize) -> Option<usize> {
+    let end = buf.len().min(from.saturating_add(window));
+    let mut i = from;
+    while i + keyword.len() <= end {
+        if buf[i..].starts_with(keyword) {
+            let prev_ok = i == 0 || !is_pdf_name(buf[i - 1]);
+            let next = i + keyword.len();
+            let next_ok = buf.get(next).is_none_or(|byte| !is_pdf_name(*byte));
+            if prev_ok && next_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_pdf_ws(buf: &[u8], mut i: usize) -> usize {
+    while matches!(buf.get(i), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | 0)) {
+        i += 1;
+    }
+    i
+}
+
+fn is_pdf_name(byte: u8) -> bool {
+    !matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | 0 | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+/// 资源里的图片, 按压缩后的字节归成同一把钥匙. 不解码整页内容流.
+#[cfg(test)]
+pub fn image_keys(doc: &Document) -> Vec<String> {
+    let mut keys = HashSet::new();
+    let mut seen = HashSet::new();
+    for (_number, page_id) in doc.get_pages() {
+        let resources = page_resource_dicts(doc, page_id);
+        collect_resource_images(doc, &resources, 0, &mut seen, &mut keys);
+    }
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort();
+    keys
+}
+
+#[cfg(test)]
+fn collect_resource_images(
+    doc: &Document,
+    resources: &[Dictionary],
+    depth: u32,
+    seen: &mut HashSet<ObjectId>,
+    keys: &mut HashSet<String>,
+) {
+    for dict in resources {
+        let Ok(xobj) = dict.get(b"XObject") else {
+            continue;
+        };
+        let Some(map) = resolve_dict(doc, xobj) else {
+            continue;
+        };
+        for (_name, value) in map.iter() {
+            let Ok(id) = value.as_reference() else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
+                continue;
+            };
+            let subtype = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .unwrap_or(b"");
+            if subtype == b"Image" {
+                keys.insert(fnv_hex(&stream.content));
+                continue;
+            }
+            if subtype == b"Form" && depth < 6 {
+                let nested = with_form_resources(resources, &stream.dict, doc);
+                collect_resource_images(doc, &nested, depth + 1, seen, keys);
+            }
+        }
+    }
+}
+
+/// 按压缩后的图片字节去掉对应的 `Do`. 不解析音符路径.
+pub fn strip_image_hashes(doc: &mut Document, hashes: &[String]) -> Result<usize, String> {
+    let wanted: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let mut targets = HashSet::new();
+    for (id, obj) in &doc.objects {
+        let Ok(stream) = obj.as_stream() else {
+            continue;
+        };
+        let subtype = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(Object::as_name)
+            .unwrap_or(b"");
+        if subtype == b"Image" && wanted.contains(fnv_hex(&stream.content).as_str()) {
+            targets.insert(*id);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let mut jobs = Vec::new();
+    for (_, page_id) in doc.get_pages() {
+        let resources = page_resource_dicts(doc, page_id);
+        let names = names_for_targets(doc, &resources, &targets);
+        if names.is_empty() {
+            continue;
+        }
+        for id in doc.get_page_contents(page_id) {
+            jobs.push((id, names.clone()));
+        }
+    }
+    let form_ids: Vec<ObjectId> = doc
+        .objects
+        .iter()
+        .filter_map(|(id, obj)| {
+            let stream = obj.as_stream().ok()?;
+            let subtype = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .unwrap_or(b"");
+            (subtype == b"Form").then_some(*id)
+        })
+        .collect();
+    for id in form_ids {
+        let Some(dict) = doc.get_object(id).ok().and_then(|obj| obj.as_stream().ok()).map(|stream| stream.dict.clone()) else {
+            continue;
+        };
+        let resources = with_form_resources(&[], &dict, doc);
+        let names = names_for_targets(doc, &resources, &targets);
+        if !names.is_empty() {
+            jobs.push((id, names));
+        }
+    }
+    let mut removed = 0usize;
+    for (id, names) in jobs {
+        removed += strip_stream_names(doc, id, &names)?;
+    }
+    Ok(removed)
+}
+
+fn names_for_targets(doc: &Document, resources: &[Dictionary], targets: &HashSet<ObjectId>) -> HashSet<Vec<u8>> {
+    let mut names = HashSet::new();
+    for dict in resources {
+        let Ok(xobj) = dict.get(b"XObject") else {
+            continue;
+        };
+        let Some(map) = resolve_dict(doc, xobj) else {
+            continue;
+        };
+        for (name, value) in map.iter() {
+            if let Ok(id) = value.as_reference() {
+                if targets.contains(&id) {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn strip_stream_names(doc: &mut Document, id: ObjectId, names: &HashSet<Vec<u8>>) -> Result<usize, String> {
+    let plain = {
+        let obj = doc.get_object(id).map_err(|err| err.to_string())?;
+        let stream = obj.as_stream().map_err(|err| err.to_string())?;
+        stream.get_plain_content().map_err(|err| err.to_string())?
+    };
+    let (next, removed) = strip_named_do(&plain, names);
+    if removed == 0 {
+        return Ok(0);
+    }
+    let obj = doc.get_object_mut(id).map_err(|err| err.to_string())?;
+    let stream = obj.as_stream_mut().map_err(|err| err.to_string())?;
+    store_fast(stream, next);
+    Ok(removed)
+}
+
+fn store_fast(stream: &mut lopdf::Stream, plain: Vec<u8>) {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(1));
+    let compressed = if encoder.write_all(&plain).is_ok() {
+        encoder.finish().unwrap_or(plain.clone())
+    } else {
+        plain.clone()
+    };
+    if compressed.len() + 32 < plain.len() {
+        stream.dict.remove(b"DecodeParms");
+        stream.dict.set("Filter", "FlateDecode");
+        stream.set_content(compressed);
+    } else {
+        stream.set_plain_content(plain);
+    }
+}
+
+fn strip_named_do(content: &[u8], names: &HashSet<Vec<u8>>) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(content.len());
+    let mut removed = 0usize;
+    let mut i = 0;
+    while i < content.len() {
+        match content[i] {
+            b'%' => {
+                while i < content.len() && content[i] != b'\n' && content[i] != b'\r' {
+                    out.push(content[i]);
+                    i += 1;
+                }
+            }
+            b'(' => {
+                out.push(b'(');
+                i += 1;
+                let mut depth = 1;
+                while i < content.len() && depth > 0 {
+                    let byte = content[i];
+                    out.push(byte);
+                    i += 1;
+                    if byte == b'\\' && i < content.len() {
+                        out.push(content[i]);
+                        i += 1;
+                    } else if byte == b'(' {
+                        depth += 1;
+                    } else if byte == b')' {
+                        depth -= 1;
+                    }
+                }
+            }
+            b'<' if content.get(i + 1) != Some(&b'<') => {
+                out.push(b'<');
+                i += 1;
+                while i < content.len() && content[i] != b'>' {
+                    out.push(content[i]);
+                    i += 1;
+                }
+            }
+            b'/' => {
+                let start = i;
+                i += 1;
+                let name_at = i;
+                while i < content.len() && is_pdf_name(content[i]) {
+                    i += 1;
+                }
+                let name = &content[name_at..i];
+                let after = i;
+                let k = skip_pdf_ws(content, i);
+                if names.contains(name) && content.get(k..).is_some_and(|rest| rest.starts_with(b"Do")) {
+                    let after_do = k + 2;
+                    let boundary = content.get(after_do).is_none_or(|byte| !is_pdf_name(*byte));
+                    if boundary {
+                        removed += 1;
+                        i = after_do;
+                        continue;
+                    }
+                }
+                out.extend_from_slice(&content[start..after]);
+                i = after;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    (out, removed)
+}
+
+pub(crate) fn fnv_hex(data: &[u8]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in data {
         hash ^= *byte as u64;
@@ -1148,6 +1815,15 @@ mod tests {
             images.iter().any(|other| other.page == 1 && same_mark(&e.fingerprint(), &other.fingerprint()))
         });
         assert!(shared.is_some(), "重复图片应能对上");
+        assert_eq!(image_keys(&doc).len(), 2);
+        let snippet = b"<< /Subtype /Image /Width 1 /Length 4 >>\nstream\nabcd\nendstream";
+        let listed = image_keys_in_file(snippet);
+        assert_eq!(listed, vec![fnv_hex(b"abcd")]);
+        let mask = b"<< /Subtype /ImageMask /Length 4 >>\nstream\nabcd\nendstream";
+        assert!(image_keys_in_file(mask).is_empty());
+        let (stripped, n) = strip_named_do(b"q /Im5 Do Q /Other Do", &HashSet::from([b"Im5".to_vec()]));
+        assert_eq!(n, 1);
+        assert_eq!(stripped, b"q  Q /Other Do");
         assert!(
             !extracted.elements.iter().any(|e| e.kind == ElemKind::Path && e.page == 0 && (e.x - 200.0).abs() < 5.0),
             "只出现一次的路径不应留下来"
@@ -1191,5 +1867,34 @@ mod tests {
             stripped.elements.iter().filter(|e| e.content == "text:OnlyPage1").count(),
             1
         );
+    }
+
+    #[test]
+    fn path_scan_skips_unrelated_streams() {
+        let mut payload = vec![b'x'; 100];
+        let marker = b"/Subtype /Image";
+        payload[10..10 + marker.len()].copy_from_slice(marker);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"<< /Length 100 >>\nstream\n");
+        body.extend_from_slice(&payload);
+        body.extend_from_slice(b"\nendstream\n");
+        body.extend_from_slice(b"<< /Subtype /Image /Width 1 /Length 4 >>\nstream\nabcd\nendstream\n");
+        let mut big = vec![b' '; 1024 * 1024 + 64];
+        big.extend_from_slice(&body);
+        let dir = std::env::temp_dir().join(format!("pdf-wipe-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.pdf");
+        std::fs::write(&path, &big).unwrap();
+        let scanned = keys_skipping_streams(&mut std::fs::File::open(&path).unwrap(), big.len() as u64).unwrap();
+        assert_eq!(scanned, vec![fnv_hex(b"abcd")]);
+
+        let saved = dir.join("sample.pdf");
+        sample().save(&saved).unwrap();
+        let bytes = std::fs::read(&saved).unwrap();
+        let mut file = std::fs::File::open(&saved).unwrap();
+        let skipped = keys_skipping_streams(&mut file, bytes.len() as u64).unwrap();
+        assert_eq!(skipped, image_keys_in_file(&bytes));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

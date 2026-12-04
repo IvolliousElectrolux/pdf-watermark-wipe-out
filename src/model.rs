@@ -310,18 +310,40 @@ pub fn output_path(source: &Path) -> PathBuf {
 
 /// 批量输出: 用来源目录里的相对路径, 写到另一个目录. 对不上前缀时只用文件名, 避免把绝对路径拼回去盖住原稿.
 pub fn batch_output_path(source: &Path, src_root: &Path, dst_root: &Path) -> PathBuf {
-    let rel = source
-        .strip_prefix(src_root)
-        .map(|path| path.to_path_buf())
-        .unwrap_or_else(|_| {
-            PathBuf::from(
-                source
-                    .file_name()
-                    .unwrap_or_else(|| OsStr::new("output.pdf")),
-            )
-        });
+    let rel = relative_under(source, src_root).unwrap_or_else(|| {
+        PathBuf::from(
+            source
+                .file_name()
+                .unwrap_or_else(|| OsStr::new("output.pdf")),
+        )
+    });
     let parent = rel.parent().unwrap_or_else(|| Path::new(""));
     dst_root.join(parent).join(cleaned_file_name(source))
+}
+
+pub(crate) fn relative_under(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        if !rel.as_os_str().is_empty() {
+            return Some(rel.to_path_buf());
+        }
+    }
+    let path_c: Vec<_> = path.components().collect();
+    let root_c: Vec<_> = root.components().collect();
+    if path_c.len() <= root_c.len() {
+        return None;
+    }
+    let same = path_c
+        .iter()
+        .zip(&root_c)
+        .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()));
+    if !same {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for component in &path_c[root_c.len()..] {
+        rel.push(component.as_os_str());
+    }
+    Some(rel)
 }
 
 #[cfg(test)]

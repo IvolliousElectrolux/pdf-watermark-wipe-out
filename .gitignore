@@ -1,3 +1,6 @@
 /target
 .DS_Store
 *.rs.bk
+
+# 从 GitHub Release 解压到这里, 本机直接打开, 不进版本库.
+/app/

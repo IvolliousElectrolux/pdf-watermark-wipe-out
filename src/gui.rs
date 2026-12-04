@@ -17,6 +17,7 @@ use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 
 use crate::batch::BatchReport;
+use crate::group::ImageClass;
 use crate::model::{self, same_mark, Elem, Fingerprint, MemoryItem, PageGeom};
 use crate::session::{self, Cmd, Evt, Opened, Updated};
 use crate::ui_font;
@@ -68,7 +69,13 @@ pub struct WipeApp {
     match_count: usize,
     drag: Option<Drag>,
     memory: Vec<MemoryItem>,
-    batch_recursive: bool,
+    class_src: PathBuf,
+    class_dst: PathBuf,
+    classes: Vec<ImageClass>,
+    class_index: Option<usize>,
+    class_file: usize,
+    class_marks: Vec<Fingerprint>,
+    class_note: String,
     batch_report: Option<Arc<BatchReport>>,
     status: SharedString,
     busy: bool,
@@ -107,9 +114,15 @@ impl WipeApp {
             match_count: 0,
             drag: None,
             memory: Vec::new(),
-            batch_recursive: true,
+            class_src: PathBuf::new(),
+            class_dst: PathBuf::new(),
+            classes: Vec::new(),
+            class_index: None,
+            class_file: 0,
+            class_marks: Vec::new(),
+            class_note: String::new(),
             batch_report: None,
-            status: "打开 PDF. 没有对上记忆时, 点选或框选水印, 再去掉每一页相同的元素.".into(),
+            status: "按图片分类: 扫描目录, 相同图片归为一类. 点选示例后, 按相对路径写出这一类.".into(),
             busy: false,
             preview_error: None,
         }
@@ -132,16 +145,41 @@ impl WipeApp {
                 self.busy = true;
                 self.status = format!("正在处理 {}/{total}  {}", done + 1, clip(&name, 48)).into();
             }
-            Evt::BatchDone(report) => {
+            Evt::ScanProgress { done, total, name } => {
+                self.busy = true;
+                self.status = format!("正在按图片分类 {done}/{total}  {}", clip(&name, 48)).into();
+            }
+            Evt::Classes(scan) => {
                 self.busy = false;
-                let unmatched = report.unmatched.len();
-                let failed = report.failed.len();
-                self.status = format!(
-                    "批量完成. 已去掉 {} 个, 没有对应水印 {unmatched} 个, 失败 {failed} 个.",
-                    report.wiped
-                )
-                .into();
+                let failed = scan.failed.len();
+                self.class_note = if scan.reread == 0 {
+                    format!("沿用 {}, 没有重读 PDF.", scan.cache_path.display())
+                } else {
+                    format!(
+                        "分类记在 {}. 沿用 {} 份, 新读 {} 份.",
+                        scan.cache_path.display(),
+                        scan.reused,
+                        scan.reread
+                    )
+                };
+                self.classes = scan.classes;
+                self.batch_report = None;
+                if self.classes.is_empty() {
+                    self.class_index = None;
+                    self.status = if failed > 0 {
+                        format!("没有可分类的 PDF, {failed} 个打不开. {}", self.class_note).into()
+                    } else {
+                        format!("这个目录里没有 PDF. {}", self.class_note).into()
+                    };
+                } else {
+                    self.class_index = Some(0);
+                    self.open_class_sample(cx);
+                }
+            }
+            Evt::ClassDone(report) => {
+                self.busy = false;
                 self.batch_report = Some(Arc::new(report));
+                self.advance_class(cx);
             }
             Evt::Opened(opened) => self.apply_opened(opened),
             Evt::Updated(updated) => self.apply_updated(updated),
@@ -173,11 +211,21 @@ impl WipeApp {
         self.elements = opened.elements;
         self.page = 0;
         self.user_zoomed = false;
+        let kept_marks = if self.class_index.is_some() {
+            std::mem::take(&mut self.class_marks)
+        } else {
+            Vec::new()
+        };
         self.selection.clear();
+        self.class_marks = kept_marks.clone();
         self.drag = None;
         self.memory = opened.memory;
         self.preview_error = opened.preview_error;
         self.rebuild_index();
+        if !kept_marks.is_empty() {
+            self.selection = kept_marks;
+            self.recompute_matches();
+        }
         if let Some(rgb) = opened.image {
             self.set_image(rgb);
         } else {
@@ -188,7 +236,19 @@ impl WipeApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("PDF");
-        self.status = if opened.removed > 0 {
+        self.status = if self.class_index.is_some() {
+            let note = std::mem::take(&mut self.class_note);
+            let note = if note.is_empty() {
+                String::new()
+            } else {
+                format!("{note} ")
+            };
+            format!(
+                "{}. {note}可以直接写出这一类. 点选了元素再写, 会先去掉对应内容.",
+                self.class_prompt()
+            )
+            .into()
+        } else if opened.removed > 0 {
             format!(
                 "「{name}」对上记忆, 已去掉 {} 处, 写到 {}",
                 opened.removed,
@@ -215,7 +275,9 @@ impl WipeApp {
         if let Some(rgb) = updated.image {
             self.set_image(rgb);
         }
-        if updated.removed > 0 {
+        if updated.removed > 0 && self.class_index.is_some() {
+            self.status = format!("已去掉 {} 处并记住. 可以点「写出这一类」.", updated.removed).into();
+        } else if updated.removed > 0 {
             self.status = format!(
                 "去掉 {} 处, 新记住 {} 条, 写到 {}",
                 updated.removed,
@@ -287,14 +349,18 @@ impl WipeApp {
     }
 
     fn open_files(&mut self, cx: &mut Context<Self>) {
-        let Some(file) = rfd::FileDialog::new()
-            .set_title("打开 PDF")
-            .add_filter("PDF", &["pdf"])
-            .pick_file()
-        else {
+        if self.busy {
+            self.status = "正在分类, 这一步结束前先不要打开别的 PDF.".into();
+            cx.notify();
             return;
-        };
-        self.open_path(file, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let file = pick_pdf();
+            if let Some(file) = file {
+                this.update(cx, |app, cx| app.open_path(file, cx)).ok();
+            }
+        })
+        .detach();
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -308,7 +374,11 @@ impl WipeApp {
         }
         self.busy = true;
         self.status = format!("正在读取 {}", path.display()).into();
-        self.send(Cmd::Open(path));
+        self.send(Cmd::Open {
+            path,
+            apply_memory: true,
+            record_paths: true,
+        });
         cx.notify();
     }
 
@@ -338,6 +408,9 @@ impl WipeApp {
             return;
         }
         self.busy = true;
+        if self.class_index.is_some() {
+            self.class_marks = self.selection.clone();
+        }
         self.status = "正在去掉选中的元素…".into();
         self.send(Cmd::Remove {
             marks: self.selection.clone(),
@@ -350,95 +423,214 @@ impl WipeApp {
         if self.busy || self.source.is_none() {
             return;
         }
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("另存 PDF")
-            .add_filter("PDF", &["pdf"]);
-        if let Some(name) = self.output.file_name().and_then(|s| s.to_str()) {
-            dialog = dialog.set_file_name(name);
-        }
-        let Some(path) = dialog.save_file() else {
-            return;
-        };
-        let path = if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-        {
-            path
-        } else {
-            path.with_extension("pdf")
-        };
-        self.busy = true;
-        self.send(Cmd::SaveAs {
-            path,
-            page: self.page,
-        });
-        cx.notify();
+        let suggested = self
+            .output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_string());
+        let page = self.page;
+        cx.spawn(async move |this, cx| {
+            let path = pick_save(suggested);
+            let Some(path) = path else {
+                return;
+            };
+            this.update(cx, |app, cx| {
+                if app.busy || app.source.is_none() {
+                    return;
+                }
+                app.busy = true;
+                app.send(Cmd::SaveAs { path, page });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    fn batch_dirs(&mut self, cx: &mut Context<Self>) {
+    fn start_class_scan(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        if self.memory.is_empty() {
-            self.status = "还没有记住的水印. 先点选一处, 去除并记住, 再批量处理.".into();
-            cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Some((src, dst)) = pick_class_dirs() else {
+                return;
+            };
+            this.update(cx, |app, cx| app.begin_class_scan(src, dst, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn begin_class_scan(&mut self, src: PathBuf, dst: PathBuf, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        let range = if self.batch_recursive {
-            "含子目录"
-        } else {
-            "仅当前目录"
+        self.class_src = src.clone();
+        self.class_dst = dst.clone();
+        self.classes.clear();
+        self.class_index = None;
+        self.class_file = 0;
+        self.class_marks.clear();
+        self.class_note.clear();
+        self.batch_report = None;
+        self.busy = true;
+        self.status = format!("正在按图片分类, 先统计 {}", src.display()).into();
+        self.send(Cmd::ScanClasses { src, dst: self.class_dst.clone() });
+        cx.notify();
+    }
+
+    fn class_prompt(&self) -> String {
+        let Some(index) = self.class_index else {
+            return String::new();
         };
-        let Some(src) = rfd::FileDialog::new()
-            .set_title(format!("选择要处理的目录 ({range})"))
-            .pick_folder()
+        let Some(class) = self.classes.get(index) else {
+            return String::new();
+        };
+        let shown = class
+            .files
+            .get(self.class_file)
+            .unwrap_or(&class.sample);
+        let name = model::relative_under(shown, &self.class_src)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| {
+                shown
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("PDF")
+                    .to_string()
+            });
+        format!(
+            "第 {}/{} 类, 这一类 {} 个里的第 {} 个, {}, {}",
+            index + 1,
+            self.classes.len(),
+            class.files.len(),
+            self.class_file + 1,
+            class.label,
+            name
+        )
+    }
+
+    fn open_class_sample(&mut self, cx: &mut Context<Self>) {
+        let Some(class) = self.class_index.and_then(|index| self.classes.get(index)) else {
+            return;
+        };
+        self.class_file = class
+            .files
+            .iter()
+            .position(|path| path == &class.sample)
+            .unwrap_or(0);
+        self.open_class_file(cx);
+    }
+
+    fn next_in_class(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(len) = self
+            .class_index
+            .and_then(|index| self.classes.get(index))
+            .map(|class| class.files.len())
         else {
             return;
         };
-        let mut out_dialog =
-            rfd::FileDialog::new().set_title(format!("选择输出目录 ({range})"));
-        if let Some(parent) = src.parent().filter(|path| path.is_dir()) {
-            out_dialog = out_dialog.set_directory(parent);
+        if len < 2 {
+            return;
         }
-        let Some(dst) = out_dialog.pick_folder() else {
+        self.class_marks = self.class_marks_now();
+        self.class_file = (self.class_file + 1) % len;
+        self.open_class_file(cx);
+    }
+
+    fn open_class_file(&mut self, cx: &mut Context<Self>) {
+        let Some(class) = self.class_index.and_then(|index| self.classes.get(index)) else {
             return;
         };
+        if class.files.is_empty() {
+            return;
+        }
+        if self.class_file >= class.files.len() {
+            self.class_file = 0;
+        }
+        let path = class.files[self.class_file].clone();
         self.busy = true;
-        self.batch_report = None;
-        self.status = format!("正在扫描 ({range}) {}", src.display()).into();
-        self.send(Cmd::Batch {
-            src,
-            dst,
-            recursive: self.batch_recursive,
+        let note = if self.class_note.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.class_note)
+        };
+        self.status = format!("{}, 正在打开.{note}", self.class_prompt()).into();
+        self.send(Cmd::Open {
+            path,
+            apply_memory: false,
+            record_paths: false,
         });
         cx.notify();
     }
 
-    fn batch_recursive_btn(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.batch_recursive;
-        let enabled = !self.busy;
-        div()
-            .id("batch-recursive")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .text_sm()
-            .cursor_pointer()
-            .bg(if on { rgb(0x1d4ed8) } else { rgb(0xffffff) })
-            .border_color(if on { rgb(0x1e40af) } else { rgb(0x94a3b8) })
-            .text_color(if on { rgb(0xffffff) } else { rgb(0x334155) })
-            .child(if on { "含子目录" } else { "仅此层" })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if enabled {
-                        this.batch_recursive = !this.batch_recursive;
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+    fn class_marks_now(&self) -> Vec<Fingerprint> {
+        if self.selection.is_empty() {
+            self.class_marks.clone()
+        } else {
+            self.selection.clone()
+        }
+    }
+
+    fn apply_class(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let marks = self.class_marks_now();
+        let Some(index) = self.class_index else {
+            return;
+        };
+        let Some(class) = self.classes.get(index) else {
+            return;
+        };
+        if self.class_src.as_os_str().is_empty() || self.class_dst.as_os_str().is_empty() {
+            return;
+        }
+        let files = class.files.clone();
+        let note = self.class_prompt();
+        self.busy = true;
+        self.status = if marks.is_empty() {
+            format!("正在原样复制这一类, {} 个文件", files.len()).into()
+        } else {
+            format!("正在写出这一类, {} 个文件", files.len()).into()
+        };
+        self.send(Cmd::ApplyClass {
+            src: self.class_src.clone(),
+            dst: self.class_dst.clone(),
+            files,
+            marks,
+            note,
+        });
+        cx.notify();
+    }
+
+    fn skip_class(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.class_index.is_none() {
+            return;
+        }
+        self.advance_class(cx);
+    }
+
+    fn advance_class(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.class_index else {
+            return;
+        };
+        let next = index + 1;
+        if next >= self.classes.len() {
+            self.class_index = None;
+            self.class_file = 0;
+            self.class_marks.clear();
+            self.status = format!("全部分类处理完, 共 {} 类.", self.classes.len()).into();
+            cx.notify();
+            return;
+        }
+        self.class_marks.clear();
+        self.selection.clear();
+        self.class_index = Some(next);
+        self.open_class_sample(cx);
     }
 
     fn toggle_mark(&mut self, mark: Fingerprint, shift: bool) {
@@ -739,6 +931,43 @@ impl WipeApp {
     }
 }
 
+fn pick_pdf() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("打开 PDF")
+        .add_filter("PDF", &["pdf"])
+        .pick_file()
+}
+
+fn pick_save(suggested: Option<String>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("另存 PDF")
+        .add_filter("PDF", &["pdf"]);
+    if let Some(name) = suggested {
+        dialog = dialog.set_file_name(name);
+    }
+    let path = dialog.save_file()?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        Some(path)
+    } else {
+        Some(path.with_extension("pdf"))
+    }
+}
+
+fn pick_class_dirs() -> Option<(PathBuf, PathBuf)> {
+    let src = rfd::FileDialog::new()
+        .set_title("选择要扫描的 PDF 目录")
+        .pick_folder()?;
+    let mut out_dialog = rfd::FileDialog::new().set_title("选择输出目录, 按原来的相对路径写出");
+    if let Some(parent) = src.parent().filter(|path| path.is_dir()) {
+        out_dialog = out_dialog.set_directory(parent);
+    }
+    let dst = out_dialog.pick_folder()?;
+    Some((src, dst))
+}
+
 fn mark_of(elem: &Elem, hot: bool) -> Mark {
     Mark {
         x: elem.x,
@@ -885,6 +1114,10 @@ impl Render for WipeApp {
         let memory = self.memory.clone();
         let output = self.output.display().to_string();
         let saved = self.saved;
+        let in_class = self.class_index.is_some();
+        let class_line = self.class_prompt();
+        let status_line = self.status.clone();
+        let show_wait = self.pages.is_empty() || (busy && self.image.is_none());
 
         div()
             .key_context("Wipe")
@@ -928,7 +1161,7 @@ impl Render for WipeApp {
                     .border_b_1()
                     .border_color(rgb(0xcbd5e1))
                     .bg(rgb(0xffffff))
-                    .child(self.btn("open", "打开 PDF", true, |this, _, cx| this.open_files(cx), cx))
+                    .child(self.btn("open", "打开 PDF", !busy, |this, _, cx| this.open_files(cx), cx))
                     .child(self.btn(
                         "prev",
                         "上一页",
@@ -971,12 +1204,11 @@ impl Render for WipeApp {
                         |this, _, cx| this.save_as(cx),
                         cx,
                     ))
-                    .child(self.batch_recursive_btn(cx))
                     .child(self.btn(
-                        "batch",
-                        "按记忆批量",
+                        "classes",
+                        "按图片分类",
                         !busy,
-                        |this, _, cx| this.batch_dirs(cx),
+                        |this, _, cx| this.start_class_scan(cx),
                         cx,
                     )),
             )
@@ -1028,6 +1260,28 @@ impl Render for WipeApp {
                                 .absolute()
                                 .inset_0(),
                             )
+                            .when(show_wait, |view| {
+                                let text = status_line.clone();
+                                view.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .p_6()
+                                        .child(
+                                            div()
+                                                .max_w(px(640.))
+                                                .p_4()
+                                                .rounded_md()
+                                                .bg(rgb(0x0f172a))
+                                                .text_color(rgb(0xf8fafc))
+                                                .text_base()
+                                                .child(text),
+                                        ),
+                                )
+                            })
                             .children(preview_error.map(|err| {
                                 div()
                                     .absolute()
@@ -1049,6 +1303,8 @@ impl Render for WipeApp {
                         saved,
                         output,
                         memory,
+                        in_class,
+                        class_line,
                         cx,
                     )),
             )
@@ -1061,7 +1317,7 @@ impl Render for WipeApp {
                     .border_color(rgb(0xcbd5e1))
                     .text_xs()
                     .text_color(rgb(0x475569))
-                    .child(self.status.clone()),
+                    .child(status_line),
             )
     }
 }
@@ -1075,6 +1331,8 @@ impl WipeApp {
         saved: bool,
         output: String,
         memory: Vec<MemoryItem>,
+        in_class: bool,
+        class_line: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let batch_report = self.batch_report.clone();
@@ -1111,7 +1369,9 @@ impl WipeApp {
                         div()
                             .text_xs()
                             .text_color(rgb(0x64748b))
-                            .child(if saved {
+                            .child(if in_class {
+                                format!("这一类写到: {}", self.class_dst.display())
+                            } else if saved {
                                 format!("输出: {output}")
                             } else if output.is_empty() {
                                 "还没有写入文件".to_string()
@@ -1120,6 +1380,59 @@ impl WipeApp {
                             }),
                     ),
             )
+            .when(in_class, |col| {
+                let line = class_line.clone();
+                let can_write = !self.busy;
+                let can_skip = !self.busy;
+                let can_next = !self.busy
+                    && self
+                        .class_index
+                        .and_then(|index| self.classes.get(index))
+                        .is_some_and(|class| class.files.len() > 1);
+                col.child(
+                    div()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(rgb(0xe2e8f0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("这一类"),
+                        )
+                        .child(div().text_sm().text_color(rgb(0x334155)).child(line))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(self.btn(
+                                    "class-next",
+                                    "下一个",
+                                    can_next,
+                                    |this, _, cx| this.next_in_class(cx),
+                                    cx,
+                                ))
+                                .child(self.btn(
+                                    "class-write",
+                                    "写出这一类",
+                                    can_write,
+                                    |this, _, cx| this.apply_class(cx),
+                                    cx,
+                                ))
+                                .child(self.btn(
+                                    "class-skip",
+                                    "跳过这一类",
+                                    can_skip,
+                                    |this, _, cx| this.skip_class(cx),
+                                    cx,
+                                )),
+                        ),
+                )
+            })
             .children(batch_report.map(batch_report_view))
             .child(
                 div()
@@ -1147,7 +1460,7 @@ impl WipeApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(0x64748b))
-                                .child("去掉之后会记在这里. 之后可用「按记忆批量」处理整个目录."),
+                                .child("单份 PDF 仍可用「去除并记住」. 整目录用「按图片分类」."),
                         )
                     }),
             )
@@ -1166,9 +1479,15 @@ fn batch_report_view(report: Arc<BatchReport>) -> impl IntoElement {
     let removed = report.removed;
     let pdfs = report.pdfs;
     let skipped = report.skipped_cleaned;
-    let mut summary = format!(
-        "{range}. 已去掉 {wiped} 个 ({removed} 处), 没有对应水印 {unmatched_n} 个, 失败 {failed_n} 个."
-    );
+    let kept = report.kept;
+    let copied = report.memory == 0;
+    let mut summary = if copied {
+        format!("{range}. 原样复制 {wiped} 个, 已有同样大小跳过 {kept} 个, 失败 {failed_n} 个.")
+    } else {
+        format!(
+            "{range}. 已去掉 {wiped} 个 ({removed} 处), 已有完整输出跳过 {kept} 个, 没有对应水印 {unmatched_n} 个, 失败 {failed_n} 个."
+        )
+    };
     if skipped > 0 {
         summary.push_str(&format!(" 跳过已处理 {skipped} 个."));
     }
@@ -1208,7 +1527,7 @@ fn batch_report_view(report: Arc<BatchReport>) -> impl IntoElement {
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("批量结果"),
+                .child(report.heading.clone()),
         )
         .child(div().text_xs().text_color(rgb(0x334155)).child(summary))
         .child(div().text_xs().text_color(rgb(0x64748b)).child(output))
@@ -1235,7 +1554,11 @@ fn batch_report_view(report: Arc<BatchReport>) -> impl IntoElement {
                 div()
                     .text_xs()
                     .text_color(rgb(0x047857))
-                    .child("全部 PDF 都对上了记忆."),
+                    .child(if copied {
+                        "已按相对路径原样复制."
+                    } else {
+                        "全部 PDF 都对上了记忆."
+                    }),
             )
         })
         .when(unmatched_n > 0, |col| {
