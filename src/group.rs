@@ -234,7 +234,7 @@ pub fn scan(
 
 const COLOR_CACHE: &str = "颜色f4767b.json";
 
-/// 把含有 `#f4767b` 的 PDF 收成一类. 不改 `图片分类.json`.
+/// 按 `#f4767b` 的形状归类. 文件多的一类排在前面. 不改 `图片分类.json`.
 pub fn scan_color(
     src: &Path,
     dst: &Path,
@@ -278,7 +278,7 @@ pub fn scan_color(
         };
         let len = meta.len();
         let mtime = mtime_ms(&meta);
-        if let Some(hit) = cached.iter().find(|row| row.path == key) {
+        if let Some(hit) = cached.get(&key) {
             if hit.len == len && hit.mtime_ms == mtime {
                 known.push(hit.clone());
                 continue;
@@ -298,7 +298,11 @@ pub fn scan_color(
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     if !jobs.is_empty() {
-        let workers = 2.min(jobs.len());
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8)
+            .min(jobs.len());
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let jobs = &jobs;
@@ -318,12 +322,12 @@ pub fn scan_color(
                         let meta = std::fs::metadata(&job.path).ok();
                         let len = meta.as_ref().map(|item| item.len()).unwrap_or(0);
                         let mtime = meta.as_ref().map(mtime_ms).unwrap_or(0);
-                        match crate::extract::file_has_mark_color(&job.path) {
-                            Ok(pink) => known.lock().expect("color").push(ColorRow {
+                        match crate::extract::pink_shape_keys(&job.path) {
+                            Ok(shapes) => known.lock().expect("color").push(ColorRow {
                                 path: rel_key(&job.rel),
                                 len,
                                 mtime_ms: mtime,
-                                pink,
+                                shapes,
                             }),
                             Err(err) => failed.lock().expect("color").push((job.rel.clone(), err)),
                         }
@@ -350,31 +354,64 @@ pub fn scan_color(
     if let Err(err) = save_color_cache(&cache_path, src, &known) {
         failed.push((PathBuf::from(COLOR_CACHE), err));
     }
-    let mut files = Vec::new();
+    let mut scanned = Vec::new();
     for row in &known {
-        if !row.pink {
+        if row.shapes.is_empty() {
             continue;
         }
-        files.push(src.join(row.path.replace('/', std::path::MAIN_SEPARATOR_STR)));
+        scanned.push(ScannedFile {
+            path: src.join(row.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            images: row.shapes.clone(),
+        });
     }
-    files.sort();
-    let classes = if let Some(sample) = files.first().cloned() {
-        vec![ImageClass {
-            key: "color:f4767b".to_string(),
-            label: "颜色 #f4767b".to_string(),
-            files,
-            sample,
-        }]
-    } else {
-        Vec::new()
-    };
+    let mut prints = HashMap::new();
+    for file in &scanned {
+        for key in &file.images {
+            if key.len() == 16 {
+                prints.insert(key.clone(), key.clone());
+            }
+        }
+    }
+    let fold = fold_keys(&prints);
+    let joined = fold.iter().filter(|(key, id)| key != id).count();
+    let grouped: Vec<ScannedFile> = scanned
+        .iter()
+        .map(|file| {
+            let mut images = Vec::new();
+            for image in &file.images {
+                let id = fold.get(image).cloned().unwrap_or_else(|| image.clone());
+                if !images.contains(&id) {
+                    images.push(id);
+                }
+            }
+            ScannedFile {
+                path: file.path.clone(),
+                images,
+            }
+        })
+        .collect();
+    let mut variants: HashMap<String, usize> = HashMap::new();
+    for id in fold.values() {
+        *variants.entry(id.clone()).or_default() += 1;
+    }
+    let mut classes = assign_classes(&grouped);
+    classes.retain(|class| !class.key.is_empty());
+    for class in &mut classes {
+        let n = class.files.len();
+        let near = variants.get(&class.key).copied().unwrap_or(1) > 1;
+        class.label = if near {
+            format!("#f4767b 相近形状, {n} 个文件")
+        } else {
+            format!("#f4767b 形状, {n} 个文件")
+        };
+    }
     Ok(ClassScan {
         classes,
         failed,
         cache_path,
         reused,
         reread,
-        joined: 0,
+        joined,
     })
 }
 
@@ -383,36 +420,63 @@ struct ColorRow {
     path: String,
     len: u64,
     mtime_ms: u64,
-    pink: bool,
+    shapes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ColorCacheFile {
     version: u32,
     src: String,
-    files: Vec<ColorRow>,
+    files: Vec<serde_json::Value>,
 }
 
-fn load_color_cache(path: &Path, src: &Path) -> Vec<ColorRow> {
+fn load_color_cache(path: &Path, src: &Path) -> HashMap<String, ColorRow> {
     let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
+        return HashMap::new();
     };
     let Ok(file) = serde_json::from_slice::<ColorCacheFile>(&bytes) else {
-        return Vec::new();
+        return HashMap::new();
     };
-    if file.version != 1 || path_key(Path::new(&file.src)) != path_key(src) {
-        return Vec::new();
+    if path_key(Path::new(&file.src)) != path_key(src) {
+        return HashMap::new();
     }
-    file.files
+    let mut out = HashMap::new();
+    for item in file.files {
+        let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let len = item.get("len").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mtime_ms = item.get("mtime_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let shapes = if let Some(list) = item.get("shapes").and_then(|v| v.as_array()) {
+            list.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+        } else if item.get("pink").and_then(|v| v.as_bool()) == Some(false) {
+            Vec::new()
+        } else {
+            continue;
+        };
+        out.insert(
+            path.to_string(),
+            ColorRow {
+                path: path.to_string(),
+                len,
+                mtime_ms,
+                shapes,
+            },
+        );
+    }
+    out
 }
 
 fn save_color_cache(path: &Path, src: &Path, files: &[ColorRow]) -> Result<(), String> {
     let file = ColorCacheFile {
-        version: 1,
+        version: 2,
         src: src.display().to_string(),
-        files: files.to_vec(),
+        files: files
+            .iter()
+            .filter_map(|row| serde_json::to_value(row).ok())
+            .collect(),
     };
-    let bytes = serde_json::to_vec_pretty(&file).map_err(|err| format!("写颜色记录失败: {err}"))?;
+    let bytes = serde_json::to_vec(&file).map_err(|err| format!("写颜色记录失败: {err}"))?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir).map_err(|err| format!("写颜色记录失败: {err}"))?;

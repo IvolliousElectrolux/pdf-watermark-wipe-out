@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          NOTES="可以按 #f4767b 直接匹配水印, 不看位置和形状. 图片分类仍然保留."
+          NOTES="按 #f4767b 再按形状分类, 文件多的一类排在前面. 黑色内容不再逐条计算, 扫描会快一些."
           for i in $(seq 1 20); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break

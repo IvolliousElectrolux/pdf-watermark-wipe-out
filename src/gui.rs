@@ -176,7 +176,11 @@ impl WipeApp {
                 if self.color_scan {
                     self.class_marks = vec![model::color_mark()];
                     self.selection.clear();
-                    self.class_note = format!("按 #f4767b 匹配, 不看位置. {}", self.class_note);
+                    self.class_note = format!(
+                        "按 #f4767b 的形状分成 {} 类, 文件多的在前. 跳过进入下一类. {}",
+                        scan.classes.len(),
+                        self.class_note
+                    );
                 }
                 self.classes = scan.classes;
                 self.batch_report = None;
@@ -691,6 +695,9 @@ impl WipeApp {
         }
         self.class_marks.clear();
         self.selection.clear();
+        if self.color_scan {
+            self.class_marks = vec![model::color_mark()];
+        }
         self.class_index = Some(next);
         self.open_class_sample(cx);
     }

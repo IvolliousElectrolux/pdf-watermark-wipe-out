@@ -51,19 +51,43 @@ pub fn extract(doc: &Document) -> Result<Extracted, String> {
 /// 颜色指纹会连路径和图片一起看, 并且只出现一页的这种颜色也留下.
 pub fn extract_for(doc: &Document, marks: &[crate::model::Fingerprint]) -> Result<Extracted, String> {
     let want_color = marks.iter().any(|mark| mark.kind == "color");
-    let record_paths = want_color || marks.iter().any(|mark| mark.kind == "path");
-    extract_opts(doc, record_paths, want_color, false)
+    let record_paths = marks.iter().any(|mark| mark.kind == "path");
+    let mut ink = ShapeInk::default();
+    extract_opts(doc, record_paths, want_color, false, &mut ink)
 }
 
-/// 这份 PDF 里有没有 `#f4767b`. 找到一处就停.
-pub fn file_has_mark_color(path: &std::path::Path) -> Result<bool, String> {
+/// 第一处 `#f4767b` 的形状指纹. 黑色路径直接跳过, 大图不解码.
+pub fn pink_shape_keys(path: &std::path::Path) -> Result<Vec<String>, String> {
     let doc = Document::load(path).map_err(|err| format!("打不开 PDF: {err}"))?;
-    let extracted = extract_opts(&doc, true, true, true)?;
-    Ok(extracted.elements.iter().any(|elem| elem.paint.is_some()))
+    let mut ink = ShapeInk {
+        on: true,
+        ..ShapeInk::default()
+    };
+    let _ = extract_opts(&doc, false, true, true, &mut ink)?;
+    Ok(shape_keys_of(&ink))
 }
 
 pub(crate) fn extract_with(doc: &Document, record_paths: bool) -> Result<Extracted, String> {
-    extract_opts(doc, record_paths, false, false)
+    let mut ink = ShapeInk::default();
+    extract_opts(doc, record_paths, false, false, &mut ink)
+}
+
+struct ShapeInk {
+    on: bool,
+    pts: Vec<(f32, f32)>,
+    texts: Vec<String>,
+    images: Vec<u64>,
+}
+
+impl Default for ShapeInk {
+    fn default() -> Self {
+        Self {
+            on: false,
+            pts: Vec::new(),
+            texts: Vec::new(),
+            images: Vec::new(),
+        }
+    }
 }
 
 fn extract_opts(
@@ -71,6 +95,7 @@ fn extract_opts(
     record_paths: bool,
     want_color: bool,
     stop_early: bool,
+    ink: &mut ShapeInk,
 ) -> Result<Extracted, String> {
     let pages = doc.get_pages();
     let mut page_geoms = Vec::with_capacity(pages.len());
@@ -99,6 +124,7 @@ fn extract_opts(
                     0,
                     record_paths,
                     want_color,
+                    ink,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -117,6 +143,7 @@ fn extract_opts(
                     0,
                     record_paths,
                     want_color,
+                    ink,
                     &mut HashSet::new(),
                     &mut raw,
                     &mut paths,
@@ -299,6 +326,7 @@ fn interpret(
     depth: u32,
     record_paths: bool,
     want_color: bool,
+    ink: &mut ShapeInk,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -431,6 +459,9 @@ fn interpret(
                     if !text_now.is_empty() && t.font_size > 0.1 && advance > 0.1 {
                         if let Some(raw) = text_raw(frame, key, index as u32, t, &g, text_now, advance)
                         {
+                            if ink.on && raw.paint.is_some() {
+                                ink.texts.push(raw.preview.clone());
+                            }
                             out.push(raw);
                         }
                     }
@@ -458,6 +489,7 @@ fn interpret(
                             depth,
                             record_paths,
                             want_color,
+                            ink,
                             visiting,
                             out,
                             paths,
@@ -467,7 +499,7 @@ fn interpret(
             }
             "m" | "l" | "c" | "v" | "y" | "h" | "re" | "n" | "S" | "s" | "f" | "F" | "f*" | "B"
             | "B*" | "b" | "b*"
-                if !record_paths => {}
+                if !record_paths && !(want_color && g_is_pink(&g)) => {}
             "m" if nums.len() >= 2 => {
                 let p = (nums[0], nums[1]);
                 path.pts.push(p);
@@ -505,6 +537,7 @@ fn interpret(
                     index as u32,
                     &op.operator,
                     paths,
+                    ink,
                 );
             }
             _ => {}
@@ -525,6 +558,7 @@ fn paint_xobject(
     depth: u32,
     record_paths: bool,
     want_color: bool,
+    ink: &mut ShapeInk,
     visiting: &mut HashSet<ObjectId>,
     out: &mut Vec<Raw>,
     paths: &mut Vec<PathRec>,
@@ -561,8 +595,8 @@ fn paint_xobject(
             dir_x: 1.0,
             dir_y: 0.0,
             font_size: 0.0,
-            paint: if want_color && image_is_pink(stream) {
-                Some(crate::model::MARK_RGB)
+            paint: if want_color {
+                pink_image_paint(stream, ink)
             } else {
                 None
             },
@@ -611,8 +645,9 @@ fn paint_xobject(
                 frame,
                 page,
                 depth + 1,
-                record_paths || want_color,
+                record_paths,
                 want_color,
+                ink,
                 visiting,
                 out,
                 paths,
@@ -650,6 +685,7 @@ fn finish_path(
     index: u32,
     operator: &str,
     paths: &mut Vec<PathRec>,
+    ink: &mut ShapeInk,
 ) {
     let pts: Vec<(f32, f32)> = path.pts.drain(..).map(|(x, y)| apply(g.ctm, x, y)).collect();
     path.start = None;
@@ -695,6 +731,18 @@ fn finish_path(
         },
         paint: mark_paint(operator, g),
     });
+    if ink.on && paths.last().is_some_and(|path| path.paint.is_some()) {
+        if !ink.pts.is_empty() {
+            ink.pts.push((f32::NAN, f32::NAN));
+        }
+        for (x, y) in pts.iter().take(160) {
+            if ink.pts.len() >= 6000 {
+                break;
+            }
+            let (dx, dy) = frame.map_point(*x, *y);
+            ink.pts.push((dx, dy));
+        }
+    }
 }
 
 fn text_raw(
@@ -741,6 +789,11 @@ fn text_raw(
         font_size: text.font_size.max(1.0),
         paint: text_paint(g),
     })
+}
+
+fn g_is_pink(g: &GState) -> bool {
+    crate::model::near_mark_color(crate::model::rgb_bytes(g.fill))
+        || crate::model::near_mark_color(crate::model::rgb_bytes(g.stroke))
 }
 
 fn mark_paint(operator: &str, g: &GState) -> Option<[u8; 3]> {
@@ -1848,6 +1901,25 @@ fn image_dict_and_data(buf: &[u8], subtype_at: usize) -> Option<(&[u8], &[u8])> 
     Some((dict, data))
 }
 
+fn pink_image_paint(stream: &Stream, ink: &mut ShapeInk) -> Option<[u8; 3]> {
+    if !ink.on {
+        return image_is_pink(stream).then_some(crate::model::MARK_RGB);
+    }
+    let bits = image_shape_bits(stream)?;
+    ink.images.push(bits);
+    Some(crate::model::MARK_RGB)
+}
+
+fn image_shape_bits(stream: &Stream) -> Option<u64> {
+    let w = dict_u32(&stream.dict, b"Width")?;
+    let h = dict_u32(&stream.dict, b"Height")?;
+    if w > 1600 || h > 1600 {
+        return None;
+    }
+    let mask = image_pink_mask(stream)?;
+    dhash(mask.w, mask.h, &mask.pix)
+}
+
 fn image_is_pink(stream: &Stream) -> bool {
     let data = if stream.dict.get(b"Filter").is_ok() {
         stream
@@ -1904,6 +1976,84 @@ fn image_is_pink(stream: &Stream) -> bool {
         return false;
     };
     samples_have_pink(colors, &samples)
+}
+
+fn image_pink_mask(stream: &Stream) -> Option<Gray> {
+    let data = if stream.dict.get(b"Filter").is_ok() {
+        stream
+            .get_plain_content()
+            .unwrap_or_else(|_| stream.content.clone())
+    } else {
+        stream.content.clone()
+    };
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let img = image::load_from_memory(&data).ok()?;
+        return mask_of(3, img.to_rgb8().as_raw(), img.width(), img.height());
+    }
+    if !image_is_pink(stream) {
+        return None;
+    }
+    let w = dict_u32(&stream.dict, b"Width")?;
+    let h = dict_u32(&stream.dict, b"Height")?;
+    let colors = match dict_name(&stream.dict, b"ColorSpace").as_deref() {
+        Some(b"DeviceGray") | Some(b"G") => 1,
+        Some(b"DeviceCMYK") | Some(b"CMYK") => 4,
+        _ => 3,
+    };
+    let predictor = dict_u32_either(&stream.dict, b"Predictor").unwrap_or(1) as usize;
+    let row = (w as usize).checked_mul(colors)?;
+    let samples = if predictor >= 10 {
+        png_unfilter(&data, row, colors, h as usize)?
+    } else if predictor == 2 {
+        tiff_unpredict(&data, row, colors, h as usize)?
+    } else if predictor == 1 {
+        let need = row.checked_mul(h as usize)?;
+        if data.len() < need {
+            return None;
+        }
+        data[..need].to_vec()
+    } else {
+        return None;
+    };
+    mask_of(colors, &samples, w, h)
+}
+
+fn mask_of(colors: usize, samples: &[u8], w: u32, h: u32) -> Option<Gray> {
+    if colors == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize)?;
+    if samples.len() < n * colors {
+        return None;
+    }
+    if !samples_have_pink(colors, samples) {
+        return None;
+    }
+    let mut pix = vec![255u8; n];
+    for i in 0..n {
+        let o = i * colors;
+        let rgb = match colors {
+            1 => {
+                let g = samples[o];
+                [g, g, g]
+            }
+            4 => cmyk_u8(
+                samples[o],
+                samples.get(o + 1).copied().unwrap_or(0),
+                samples.get(o + 2).copied().unwrap_or(0),
+                samples.get(o + 3).copied().unwrap_or(0),
+            ),
+            _ => [
+                samples[o],
+                samples.get(o + 1).copied().unwrap_or(0),
+                samples.get(o + 2).copied().unwrap_or(0),
+            ],
+        };
+        if crate::model::near_mark_color_image(rgb) {
+            pix[i] = 0;
+        }
+    }
+    Some(Gray { w, h, pix })
 }
 
 fn jpeg_has_pink(data: &[u8]) -> bool {
@@ -2244,6 +2394,140 @@ fn to_gray(w: u32, h: u32, colors: usize, samples: &[u8]) -> Option<Gray> {
         };
     }
     Some(Gray { w, h, pix })
+}
+
+fn shape_keys_of(ink: &ShapeInk) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(bits) = raster_dhash(&ink.pts) {
+        keys.push(format!("{bits:016x}"));
+    }
+    for bits in &ink.images {
+        let hex = format!("{bits:016x}");
+        if !keys.contains(&hex) {
+            keys.push(hex);
+        }
+    }
+    if keys.is_empty() && !ink.texts.is_empty() {
+        let mut texts = ink.texts.clone();
+        texts.sort();
+        texts.dedup();
+        keys.push(format!("t:{}", fnv_hex(texts.join("\n").as_bytes())));
+    }
+    keys
+}
+
+fn raster_dhash(pts: &[(f32, f32)]) -> Option<u64> {
+    let valid: Vec<(f32, f32)> = pts.iter().copied().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+    if valid.len() < 2 {
+        return None;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (x, y) in &valid {
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max(*x);
+        max_y = max_y.max(*y);
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    const N: u32 = 96;
+    let mut pix = vec![255u8; (N * N) as usize];
+    let mut sub = Vec::new();
+    let flush = |sub: &mut Vec<(f32, f32)>, pix: &mut [u8]| {
+        if sub.len() >= 3 && sub.len() <= 5 {
+            fill_box(pix, N, sub, min_x, min_y, span_x, span_y);
+        }
+        for pair in sub.windows(2) {
+            draw_line(pix, N, pair[0], pair[1], min_x, min_y, span_x, span_y);
+        }
+        sub.clear();
+    };
+    for point in pts {
+        if !point.0.is_finite() || !point.1.is_finite() {
+            flush(&mut sub, &mut pix);
+            continue;
+        }
+        sub.push(*point);
+    }
+    flush(&mut sub, &mut pix);
+    dhash(N, N, &pix)
+}
+
+fn to_grid(x: f32, y: f32, n: u32, min_x: f32, min_y: f32, span_x: f32, span_y: f32) -> (i32, i32) {
+    let scale = (n - 1) as f32 / span_x.max(span_y);
+    let ox = ((n - 1) as f32 - span_x * scale) * 0.5;
+    let oy = ((n - 1) as f32 - span_y * scale) * 0.5;
+    let gx = (ox + (x - min_x) * scale).round() as i32;
+    let gy = (oy + (y - min_y) * scale).round() as i32;
+    (gx.clamp(0, n as i32 - 1), gy.clamp(0, n as i32 - 1))
+}
+
+fn fill_box(pix: &mut [u8], n: u32, pts: &[(f32, f32)], min_x: f32, min_y: f32, span_x: f32, span_y: f32) {
+    let mut x0 = n as i32;
+    let mut y0 = n as i32;
+    let mut x1 = 0i32;
+    let mut y1 = 0i32;
+    for (x, y) in pts {
+        let (gx, gy) = to_grid(*x, *y, n, min_x, min_y, span_x, span_y);
+        x0 = x0.min(gx);
+        y0 = y0.min(gy);
+        x1 = x1.max(gx);
+        y1 = y1.max(gy);
+    }
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            pix[(y as u32 * n + x as u32) as usize] = 0;
+        }
+    }
+}
+
+fn draw_line(
+    pix: &mut [u8],
+    n: u32,
+    a: (f32, f32),
+    b: (f32, f32),
+    min_x: f32,
+    min_y: f32,
+    span_x: f32,
+    span_y: f32,
+) {
+    let (mut x0, mut y0) = to_grid(a.0, a.1, n, min_x, min_y, span_x, span_y);
+    let (x1, y1) = to_grid(b.0, b.1, n, min_x, min_y, span_x, span_y);
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx - dy;
+    loop {
+        stamp(pix, n, x0, y0);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 > -dy {
+            err -= dy;
+            x0 += sx;
+        }
+        if e2 < dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn stamp(pix: &mut [u8], n: u32, x: i32, y: i32) {
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let xx = x + dx;
+            let yy = y + dy;
+            if xx >= 0 && yy >= 0 && xx < n as i32 && yy < n as i32 {
+                pix[(yy as u32 * n + xx as u32) as usize] = 0;
+            }
+        }
+    }
 }
 
 /// 裁掉四周底色后做成 8×8 差分指纹. 位置不同、分辨率接近的同一张水印会对上.
@@ -2610,6 +2894,35 @@ mod tests {
             }
         }
         (w, h, pix)
+    }
+
+    #[test]
+    fn shifted_outline_keeps_the_same_shape() {
+        let square = |ox: f32, oy: f32| {
+            vec![
+                (ox, oy),
+                (ox + 40.0, oy),
+                (ox + 40.0, oy + 24.0),
+                (ox + 20.0, oy + 24.0),
+                (ox, oy + 24.0),
+                (ox, oy + 12.0),
+                (ox, oy),
+            ]
+        };
+        let a = raster_dhash(&square(8.0, 12.0)).unwrap();
+        let b = raster_dhash(&square(180.0, 420.0)).unwrap();
+        assert_eq!(a, b, "同一形状挪个位置, 指纹应相同");
+        let ell = vec![
+            (0.0, 0.0),
+            (0.0, 50.0),
+            (14.0, 50.0),
+            (14.0, 14.0),
+            (46.0, 14.0),
+            (46.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let c = raster_dhash(&ell).unwrap();
+        assert_ne!(a, c, "方块和 L 形不应是同一形状");
     }
 
     #[test]
