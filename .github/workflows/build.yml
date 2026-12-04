@@ -24,7 +24,7 @@ jobs:
             cli: pdf-watermark-wipe-outc.exe
             cli_out: pdf-watermark-wipe-out.com
             lib: pdfium.dll
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: macos-arm64
             pdfium: mac-arm64
@@ -32,7 +32,7 @@ jobs:
             cli: pdf-watermark-wipe-outc
             cli_out: pdf-watermark-wipe-outc
             lib: libpdfium.dylib
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             asset: macos-x64
             pdfium: mac-x64
@@ -40,6 +40,7 @@ jobs:
             cli: pdf-watermark-wipe-outc
             cli_out: pdf-watermark-wipe-outc
             lib: libpdfium.dylib
+    name: ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

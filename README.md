@@ -26,4 +26,4 @@
 cargo run --release
 ```
 
-GitHub Actions 在 `windows-latest` 和 `macos-14` (arm64 本机, x86_64 交叉) 上编译, 并把对应的 Pdfium 打进压缩包. 推送 `v*` 标签时, 三个压缩包挂到同名 Release. Windows 包里是 `pdf-watermark-wipe-out.exe`, `pdf-watermark-wipe-out.com` 和 `pdfium.dll`.
+GitHub Actions 在 `windows-latest` 和 `macos-15` (arm64 本机, x86_64 交叉) 上编译, 并把对应的 Pdfium 打进压缩包. 推送 `v*` 标签时, 三个压缩包挂到同名 Release. Windows 包里是 `pdf-watermark-wipe-out.exe`, `pdf-watermark-wipe-out.com` 和 `pdfium.dll`.
