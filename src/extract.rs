@@ -2715,17 +2715,17 @@ mod tests {
         let mark = color_mark();
         assert!(same_mark(&mark, &color_mark()));
         let extracted = extract_for(&doc, &[mark.clone()]).unwrap();
-        let hits: Vec<_> = extracted.elements.iter().filter(|elem| hits(elem, &mark)).collect();
-        assert!(hits.len() >= 4, "两块路径, 一行字, 一张粉图, 实际 {}", hits.len());
-        assert!(hits.iter().any(|elem| elem.kind == ElemKind::Text && elem.content.contains("Preview")));
-        assert!(hits.iter().filter(|elem| elem.kind == ElemKind::Path).count() >= 2);
-        assert!(hits.iter().any(|elem| elem.kind == ElemKind::Image));
+        let matched: Vec<_> = extracted.elements.iter().filter(|elem| hits(elem, &mark)).collect();
+        assert!(matched.len() >= 4, "两块路径, 一行字, 一张粉图, 实际 {}", matched.len());
+        assert!(matched.iter().any(|elem| elem.kind == ElemKind::Text && elem.content.contains("Preview")));
+        assert!(matched.iter().filter(|elem| elem.kind == ElemKind::Path).count() >= 2);
+        assert!(matched.iter().any(|elem| elem.kind == ElemKind::Image));
         assert!(extracted.elements.iter().any(|elem| elem.content.contains("Sonata") && elem.paint.is_none()));
         assert!(extracted
             .elements
             .iter()
             .any(|elem| elem.kind == ElemKind::Image && elem.paint.is_none()));
-        let edits = crate::model::edits_of(&hits);
+        let edits = crate::model::edits_of(&matched);
         edit::apply(&mut doc, &edits).unwrap();
         let again = extract_for(&doc, &[mark.clone()]).unwrap();
         assert!(again.elements.iter().all(|elem| !hits(elem, &mark)));
