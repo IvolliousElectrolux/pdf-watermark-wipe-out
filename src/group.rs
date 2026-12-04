@@ -437,7 +437,7 @@ fn load_color_cache(path: &Path, src: &Path) -> HashMap<String, ColorRow> {
     let Ok(file) = serde_json::from_slice::<ColorCacheFile>(&bytes) else {
         return HashMap::new();
     };
-    if path_key(Path::new(&file.src)) != path_key(src) {
+    if file.version != 3 || path_key(Path::new(&file.src)) != path_key(src) {
         return HashMap::new();
     }
     let mut out = HashMap::new();
@@ -469,7 +469,7 @@ fn load_color_cache(path: &Path, src: &Path) -> HashMap<String, ColorRow> {
 
 fn save_color_cache(path: &Path, src: &Path, files: &[ColorRow]) -> Result<(), String> {
     let file = ColorCacheFile {
-        version: 2,
+        version: 3,
         src: src.display().to_string(),
         files: files
             .iter()

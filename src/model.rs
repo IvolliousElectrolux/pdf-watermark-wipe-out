@@ -8,25 +8,30 @@ use serde::{Deserialize, Serialize};
 /// 位置容差, 约占页面的 0.8% (A4 上大约 5 pt).
 pub const POS_TOL: f32 = 0.008;
 
-/// 这套水印专用的颜色 `#f4767b`. 别的内容不用它.
+/// 屏幕上吸出来的颜色 `#f4767b`. 这是红字以大约 60% 透明度盖在白底上之后的颜色.
 pub const MARK_RGB: [u8; 3] = [0xf4, 0x76, 0x7b];
+
+/// PDF 里实际写的填色 `0.929 0.11 0.141 rg`, 约 `#ed1c24`.
+pub const INK_RGB: [u8; 3] = [237, 28, 36];
 
 pub fn rgb_bytes(c: [f32; 3]) -> [u8; 3] {
     c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
+fn near_rgb(rgb: [u8; 3], target: [u8; 3], tol: u8) -> bool {
+    rgb[0].abs_diff(target[0]) <= tol
+        && rgb[1].abs_diff(target[1]) <= tol
+        && rgb[2].abs_diff(target[2]) <= tol
+}
+
 /// 矢量填色按通道 ±6, 够盖住 `rg` 写成三位小数时的舍入.
 pub fn near_mark_color(rgb: [u8; 3]) -> bool {
-    rgb[0].abs_diff(MARK_RGB[0]) <= 6
-        && rgb[1].abs_diff(MARK_RGB[1]) <= 6
-        && rgb[2].abs_diff(MARK_RGB[2]) <= 6
+    near_rgb(rgb, MARK_RGB, 6) || near_rgb(rgb, INK_RGB, 6)
 }
 
 /// 图片像素放宽到 ±14, JPEG 会把纯色拉开一点.
 pub fn near_mark_color_image(rgb: [u8; 3]) -> bool {
-    rgb[0].abs_diff(MARK_RGB[0]) <= 14
-        && rgb[1].abs_diff(MARK_RGB[1]) <= 14
-        && rgb[2].abs_diff(MARK_RGB[2]) <= 14
+    near_rgb(rgb, MARK_RGB, 14) || near_rgb(rgb, INK_RGB, 14)
 }
 
 pub fn color_mark() -> Fingerprint {
