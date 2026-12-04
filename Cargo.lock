@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-watermark-wipe-out"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel 2.5.0",
  "flate2",

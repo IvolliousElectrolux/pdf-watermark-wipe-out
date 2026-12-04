@@ -2033,10 +2033,10 @@ pub(crate) fn dhash(w: u32, h: u32, pix: &[u8]) -> Option<u64> {
     let mut samples = [0u8; 9 * 8];
     let mut min_v = 255u8;
     let mut max_v = 0u8;
-    for gy in 0..8 {
-        for gx in 0..9 {
+    for gy in 0..8u32 {
+        for gx in 0..9u32 {
             let value = box_sample(pix, w, x0, y0, cw, ch, gx, gy);
-            samples[gy * 9 + gx] = value;
+            samples[(gy * 9 + gx) as usize] = value;
             min_v = min_v.min(value);
             max_v = max_v.max(value);
         }
@@ -2045,10 +2045,10 @@ pub(crate) fn dhash(w: u32, h: u32, pix: &[u8]) -> Option<u64> {
         return None;
     }
     let mut bits = 0u64;
-    for y in 0..8 {
-        for x in 0..8 {
-            if samples[y * 9 + x] > samples[y * 9 + x + 1] {
-                bits |= 1 << (y * 8 + x);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            if samples[(y * 9 + x) as usize] > samples[(y * 9 + x + 1) as usize] {
+                bits |= 1u64 << (y * 8 + x);
             }
         }
     }

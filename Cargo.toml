@@ -1,6 +1,6 @@
 [package]
 name = "pdf-watermark-wipe-out"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "按元素去掉 PDF 里每页位置和内容都相同的水印"
 publish = false
