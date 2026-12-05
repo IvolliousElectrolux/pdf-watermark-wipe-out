@@ -70,7 +70,33 @@ jobs:
         run: cargo test --target ${{ matrix.target }}
 
       - name: Build
-        run: cargo build -r --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # gpui 编 Metal 时不看交叉编译目标, x86_64 包会嵌进 arm64 着色器, 一打开就退出.
+            wrap="${RUNNER_TEMP}/xcrun-wrap"
+            mkdir -p "$wrap"
+            printf '%s\n' \
+              '#!/bin/bash' \
+              'if [[ "${1:-}" == "-sdk" && "${3:-}" == "metal" && " $* " != *" -arch "* ]]; then' \
+              '  case "${CARGO_CFG_TARGET_ARCH:-}" in' \
+              '    aarch64) march=arm64 ;;' \
+              '    x86_64) march=x86_64 ;;' \
+              '    *) march="" ;;' \
+              '  esac' \
+              '  if [[ -n "$march" ]]; then' \
+              '    exec /usr/bin/xcrun "$@" -arch "$march"' \
+              '  fi' \
+              'fi' \
+              'exec /usr/bin/xcrun "$@"' \
+              > "$wrap/xcrun"
+            chmod +x "$wrap/xcrun"
+            export PATH="$wrap:$PATH"
+            # strip 会拆掉链接器写下的签名, macOS 会在启动时直接杀掉进程.
+            export CARGO_PROFILE_RELEASE_STRIP=none
+          fi
+          cargo build -r --target ${{ matrix.target }}
 
       - name: Pack
         shell: bash
@@ -79,11 +105,6 @@ jobs:
           VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           STAGE="pdf-watermark-wipe-out-${VER}-${{ matrix.asset }}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
-          cp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$STAGE/${{ matrix.cli_out }}"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            chmod +x "$STAGE/${{ matrix.bin }}" "$STAGE/${{ matrix.cli_out }}"
-          fi
 
           curl -fsSL -o pdfium.tgz \
             "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F6406/pdfium-${{ matrix.pdfium }}.tgz"
@@ -91,11 +112,25 @@ jobs:
           tar -xzf pdfium.tgz -C pdfium-extract
           LIB=$(find pdfium-extract -name '${{ matrix.lib }}' | head -n 1)
           test -n "$LIB"
-          cp "$LIB" "$STAGE/${{ matrix.lib }}"
 
           if [ "${{ runner.os }}" = "macOS" ]; then
+            APP="$STAGE/pdf-watermark-wipe-out.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$APP/Contents/MacOS/${{ matrix.bin }}"
+            cp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$STAGE/${{ matrix.cli_out }}"
+            cp "$LIB" "$APP/Contents/Frameworks/${{ matrix.lib }}"
+            sed "s/__VERSION__/${VER}/g" pack/macos/Info.plist > "$APP/Contents/Info.plist"
+            chmod +x "$APP/Contents/MacOS/${{ matrix.bin }}" "$STAGE/${{ matrix.cli_out }}"
+            codesign --force --sign - --timestamp=none "$APP/Contents/Frameworks/${{ matrix.lib }}"
+            codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/${{ matrix.bin }}"
+            codesign --force --sign - --timestamp=none "$STAGE/${{ matrix.cli_out }}"
+            codesign --force --sign - --timestamp=none "$APP"
+            codesign --verify --verbose=2 "$APP"
             ditto -c -k --sequesterRsrc --keepParent "$STAGE" "${STAGE}.zip"
           else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+            cp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$STAGE/${{ matrix.cli_out }}"
+            cp "$LIB" "$STAGE/${{ matrix.lib }}"
             tar -a -cf "${STAGE}.zip" "$STAGE"
           fi
           echo "STAGE=$STAGE" >> "$GITHUB_ENV"
@@ -115,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          NOTES="水印在 PDF 里是 #ed1c24, 盖在白底上才变成屏幕上的 #f4767b. 两种都匹配. 旧的颜色分类记录不再沿用."
+          NOTES="macOS 改为已签名的 .app, 打开不再闪退. 同一张 PREVIEW 遮罩下, 彩色图字节不同也会去掉."
           for i in $(seq 1 20); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break
