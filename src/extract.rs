@@ -581,9 +581,13 @@ fn paint_xobject(
             return;
         }
         let hash = fnv_hex(&stream.content);
+        let content = match smask_hash(doc, stream) {
+            Some(mask) => format!("image:{hash}|{mask}"),
+            None => format!("image:{hash}"),
+        };
         out.push(Raw {
             kind: ElemKind::Image,
-            content: format!("image:{hash}"),
+            content,
             preview: format!("图片 {hash}"),
             bounds,
             edits: vec![Edit {
@@ -1643,13 +1647,14 @@ fn collect_resource_images(
     }
 }
 
-/// 按压缩后的图片字节去掉对应的 `Do`. 不解析音符路径.
+/// 按图片字节去掉对应的 `Do`. 钥匙写成 `彩色图|遮罩` 时, 遮罩相同的另一张图也去掉.
+/// 不解析音符路径.
 pub fn strip_image_hashes(doc: &mut Document, hashes: &[String]) -> Result<usize, String> {
-    let wanted: HashSet<&str> = hashes.iter().map(String::as_str).collect();
-    if wanted.is_empty() {
+    let (image_hashes, mask_hashes) = split_image_keys(hashes);
+    if image_hashes.is_empty() && mask_hashes.is_empty() {
         return Ok(0);
     }
-    let mut targets = HashSet::new();
+    let mut listed = Vec::new();
     for (id, obj) in &doc.objects {
         let Ok(stream) = obj.as_stream() else {
             continue;
@@ -1659,8 +1664,32 @@ pub fn strip_image_hashes(doc: &mut Document, hashes: &[String]) -> Result<usize
             .get(b"Subtype")
             .and_then(Object::as_name)
             .unwrap_or(b"");
-        if subtype == b"Image" && wanted.contains(fnv_hex(&stream.content).as_str()) {
+        if subtype != b"Image" {
+            continue;
+        }
+        let mask = stream
+            .dict
+            .get(b"SMask")
+            .ok()
+            .and_then(|value| value.as_reference().ok());
+        listed.push((*id, fnv_hex(&stream.content), mask));
+    }
+    let by_id: HashMap<ObjectId, String> = listed
+        .iter()
+        .map(|(id, hash, _)| (*id, hash.clone()))
+        .collect();
+    let mut targets = HashSet::new();
+    for (id, hash, mask) in &listed {
+        if image_hashes.contains(hash.as_str()) {
             targets.insert(*id);
+        }
+        if let Some(mask_id) = mask {
+            if by_id
+                .get(mask_id)
+                .is_some_and(|mask_hash| mask_hashes.contains(mask_hash.as_str()))
+            {
+                targets.insert(*id);
+            }
         }
     }
     if targets.is_empty() {
@@ -1705,6 +1734,38 @@ pub fn strip_image_hashes(doc: &mut Document, hashes: &[String]) -> Result<usize
         removed += strip_stream_names(doc, id, &names)?;
     }
     Ok(removed)
+}
+
+fn smask_hash(doc: &Document, stream: &Stream) -> Option<String> {
+    let id = stream.dict.get(b"SMask").ok()?.as_reference().ok()?;
+    let mask = doc.get_object(id).ok()?.as_stream().ok()?;
+    Some(fnv_hex(&mask.content))
+}
+
+/// `彩色图` 或 `彩色图|遮罩`. 旧记录只有彩色图.
+fn split_image_keys(hashes: &[String]) -> (HashSet<&str>, HashSet<&str>) {
+    let mut images = HashSet::new();
+    let mut masks = HashSet::new();
+    for item in hashes {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        match item.split_once('|') {
+            Some((image, mask)) => {
+                if !image.is_empty() {
+                    images.insert(image);
+                }
+                if !mask.is_empty() {
+                    masks.insert(mask);
+                }
+            }
+            None => {
+                images.insert(item);
+            }
+        }
+    }
+    (images, masks)
 }
 
 fn names_for_targets(doc: &Document, resources: &[Dictionary], targets: &HashSet<ObjectId>) -> HashSet<Vec<u8>> {
@@ -2827,6 +2888,107 @@ mod tests {
             stripped.elements.iter().filter(|e| e.content == "text:OnlyPage1").count(),
             1
         );
+    }
+
+    #[test]
+    fn shared_soft_mask_strips_the_other_image() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mask_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            b"MASK".to_vec(),
+        )));
+        let image = |doc: &mut Document, bytes: &[u8], masked: bool| {
+            let mut dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            };
+            if masked {
+                dict.set("SMask", Object::Reference(mask_id));
+            }
+            doc.add_object(Object::Stream(Stream::new(dict, bytes.to_vec())))
+        };
+        let image_a = image(&mut doc, b"AAAA", true);
+        let image_b = image(&mut doc, b"BBBB", true);
+        let image_c = image(&mut doc, b"CCCC", false);
+        let content = lopdf::content::Content {
+            operations: vec![
+                op("q", vec![]),
+                op("cm", vec![40.into(), 0.into(), 0.into(), 40.into(), 10.into(), 10.into()]),
+                op("Do", vec!["ImA".into()]),
+                op("Q", vec![]),
+                op("q", vec![]),
+                op("cm", vec![40.into(), 0.into(), 0.into(), 40.into(), 60.into(), 10.into()]),
+                op("Do", vec!["ImB".into()]),
+                op("Q", vec![]),
+                op("q", vec![]),
+                op("cm", vec![40.into(), 0.into(), 0.into(), 40.into(), 110.into(), 10.into()]),
+                op("Do", vec!["ImC".into()]),
+                op("Q", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.encode().unwrap(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "ImA" => Object::Reference(image_a),
+                    "ImB" => Object::Reference(image_b),
+                    "ImC" => Object::Reference(image_c),
+                },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1,
+                "Kids" => vec![Object::Reference(page_id)],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let extracted = extract(&doc).unwrap();
+        let picked = extracted
+            .elements
+            .iter()
+            .find(|elem| elem.content == format!("image:{}|{}", fnv_hex(b"AAAA"), fnv_hex(b"MASK")))
+            .expect("带遮罩的图应记下遮罩钥匙");
+        let key = picked.content.trim_start_matches("image:").to_string();
+        let removed = strip_image_hashes(&mut doc, &[key]).unwrap();
+        assert_eq!(removed, 2);
+        let plain = doc
+            .get_object(content_id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .get_plain_content()
+            .unwrap();
+        let text = String::from_utf8_lossy(&plain);
+        assert!(!text.contains("ImA"), "{text}");
+        assert!(!text.contains("ImB"), "{text}");
+        assert!(text.contains("ImC"), "{text}");
     }
 
     #[test]

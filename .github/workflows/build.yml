@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build:
@@ -125,3 +126,20 @@ jobs:
           done
           gh release view "$TAG" >/dev/null
           gh release upload "$TAG" "${STAGE}.zip" --clobber
+
+  release-cache:
+    needs: build
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release build cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="${{ github.repository }}"
+          gh cache list --repo "$repo" --limit 100 --json id \
+            --jq '.[].id' > /tmp/cache-ids.txt || true
+          while read -r id; do
+            [ -n "$id" ] || continue
+            gh cache delete "$id" --repo "$repo" || true
+          done < /tmp/cache-ids.txt
