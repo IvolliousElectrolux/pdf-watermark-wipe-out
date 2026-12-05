@@ -74,32 +74,19 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = "macOS" ]; then
-            # 本机 arm64 不能再加 -arch, 否则 -MO 会被拒. 交叉编译 x86_64 必须指定架构, 并拿掉 -MO.
+            if [ "${{ matrix.asset }}" = "macos-x64" ]; then
+              arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+            fi
+            # 显式 -arch 会让 -MO 被拒, 拿掉 -MO 后编译器直接崩溃.
+            # Intel 包改为用 Rosetta 跑 x86_64 的 metal, 着色器架构跟进程走.
             wrap="${RUNNER_TEMP}/xcrun-wrap"
             mkdir -p "$wrap"
             printf '%s\n' \
               '#!/bin/bash' \
-              'march=""' \
-              'case "${CARGO_CFG_TARGET_ARCH:-}" in' \
-              '  x86_64) march=x86_64 ;;' \
-              'esac' \
-              'args=()' \
-              'for a in "$@"; do' \
-              '  if [[ -n "$march" && "$a" == "-MO" ]]; then' \
-              '    continue' \
-              '  fi' \
-              '  args+=("$a")' \
-              'done' \
-              'if [[ -n "$march" && "${1:-}" == "-sdk" && "${3:-}" == "metal" ]]; then' \
-              '  found=0' \
-              '  for a in "${args[@]}"; do' \
-              '    [[ "$a" == "-arch" ]] && found=1' \
-              '  done' \
-              '  if [[ "$found" == "0" ]]; then' \
-              '    args+=("-arch" "$march")' \
-              '  fi' \
+              'if [[ "${CARGO_CFG_TARGET_ARCH:-}" == "x86_64" ]]; then' \
+              '  exec arch -x86_64 /usr/bin/xcrun "$@"' \
               'fi' \
-              'exec /usr/bin/xcrun "${args[@]}"' \
+              'exec /usr/bin/xcrun "$@"' \
               > "$wrap/xcrun"
             chmod +x "$wrap/xcrun"
             export PATH="$wrap:$PATH"
